@@ -7,7 +7,7 @@ from unpack_nat_core import get_object_group
 from fastapi.responses import FileResponse
 # from unpack_nat_core import detect_vendor as dv
 BASE_DIR = DATA_DIR + "/config_files_clear"
-from unpack_nat_parser import Detail_FXOS_Parser, Detail_ASA_Parser
+from unpack_nat_parser import Detail_FXOS_Parser, Detail_ASA_Parser,Detail_IOS_XE_Parser,Detail_IOS_Parser, Detail_FortiOS_Parser,Detail_Huawei_Parser
 
 
 class NatSearchRequest(BaseModel):
@@ -18,6 +18,14 @@ class NatSearchRequest(BaseModel):
 
 router = APIRouter(prefix="/api/nat", tags=["NAT Viewer"])
 
+parser_table={
+    "FortiOS":Detail_FortiOS_Parser,
+    "Cisco IOS":Detail_IOS_Parser,
+    "Cisco ASA":Detail_ASA_Parser,
+    "Cisco FXOS":Detail_FXOS_Parser,
+    "Huawei VRP": Detail_Huawei_Parser,
+
+}
 
 @router.post("/search")
 async def search_nat_rules(req: NatSearchRequest):
@@ -64,18 +72,12 @@ async def get_nat_exp_page():
 
 
 from exp_nat_parser import parse_device_config, expand_object_name
-
-# Если у вас уже есть router в этом файле (например, для отдачи nat_viewer_exp.html),
-# используйте его. Если не
-
 from unpack_group_core import find_device_config, vm
 import os
 
-import re
 
 from typing import Union, Optional
 
-from unpack_nat_parser import CiscoASA_NAT_Parser, Detail_FXOS_Parser
 
 
 @router.get("/detail")
@@ -97,27 +99,40 @@ async def get_nat_rule_detail(
         raise HTTPException(status_code=404, detail=f"Конфиг устройства {device} не найден")
 
     vendor = os.path.basename(os.path.dirname(file_path))
-    vendor_lower = vendor.lower()
+    # vendor_lower = vendor.lower()
 
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             config_text = f.read()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка чтения конфига: {str(e)}")
-
+    print("vendor lower is", vendor)
     # Чистое разделение по классам вендоров
-    if "fxos" in vendor_lower:
-        parser = Detail_FXOS_Parser(config_text)
-        return parser.get_details(line_num)
+    # if "fxos" in vendor_lower:
+    #     parser = Detail_FXOS_Parser(config_text)
+    #     return parser.get_details(line_num)
+    #
+    # elif "asa" in vendor_lower:
+    #     # Аналогично вынесем в Detail_ASA_Parser следующим шагом
+    #     parser = Detail_ASA_Parser(config_text)  # пока временно через тот же класс или фоллбэк
+    #     return parser.get_details(line_num)
+    #
+    # elif "ios xe" in vendor_lower:
+    #     print("vendor is", vendor_lower)
+    #     parser = Detail_IOS_XE_Parser(config_text)
+    #     return parser.get_details(line_num)
+    #
+    # elif "ios" in vendor_lower:  # Чистый классический IOS (например, папка 'cisco_ios')
+    #     parser = Detail_IOS_Parser(config_text)
+    #     return parser.get_details(line_num)
 
-    elif "asa" in vendor_lower:
-        # Аналогично вынесем в Detail_ASA_Parser следующим шагом
-        parser = Detail_ASA_Parser(config_text)  # пока временно через тот же класс или фоллбэк
-        return parser.get_details(line_num)
-
-    elif "ios" in vendor_lower:
-        # Логика для IOS XE
-        # ...
-        pass
+    # if "fortios" in vendor_lower:
+    #     print("forti class")
+    #     print("vendor is", vendor_lower)
+    #     # FortiOS / FortiGate
+    #     parser = parser_table.get()(config_text)
+    #     return parser.get_details(line_num)
+    parser = parser_table.get(vendor)(config_text)
+    return parser.get_details(line_num)
 
     raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")

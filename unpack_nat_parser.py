@@ -864,7 +864,50 @@ class Fortigate_NAT_Parser:
         self.config_text = config_text
         self.lines = config_text.splitlines()
         self.services = self._parse_firewall_services()
+        self.ippools = self._parse_firewall_ippools()
 
+    def _parse_firewall_ippools(self):
+        """Парсит пулы IP-адресов FortiOS (config firewall ippool)"""
+        ippools = {}
+        i = 0
+        n = len(self.lines)
+
+        while i < n:
+            raw = self.lines[i].strip()
+            if raw.startswith("config firewall ippool"):
+                i += 1
+                while i < n:
+                    line = self.lines[i].strip()
+                    if line.startswith("end"):
+                        break
+                    if line.startswith("edit"):
+                        pool_name = line.split(maxsplit=1)[1].strip('"\'').lower()
+                        start_ip = ""
+                        end_ip = ""
+
+                        j = i + 1
+                        while j < n:
+                            sub_line = self.lines[j].strip()
+                            if sub_line == "next" or sub_line.startswith("edit") or sub_line.startswith("end"):
+                                break
+                            if sub_line.startswith("set startip"):
+                                parts = sub_line.split()
+                                if len(parts) > 2:
+                                    start_ip = parts[2].strip('"\'')
+                            if sub_line.startswith("set endip"):
+                                parts = sub_line.split()
+                                if len(parts) > 2:
+                                    end_ip = parts[2].strip('"\'')
+                            j += 1
+
+                        ippools[pool_name] = {
+                            "startip": start_ip,
+                            "endip": end_ip or start_ip
+                        }
+                        i = j - 1
+                    i += 1
+            i += 1
+        return ippools
     def _parse_firewall_services(self):
         """Парсит как кастомные сервисы, так и группы сервисов Fortinet"""
         services = {}
@@ -967,8 +1010,10 @@ class Fortigate_NAT_Parser:
         while i < n:
             raw_line = self.lines[i].strip()
 
+            # Добавили условие захвата config firewall policy
             if raw_line.startswith("config firewall vip") or \
-                    raw_line.startswith("config firewall central-snat-map"):
+                    raw_line.startswith("config firewall central-snat-map") or \
+                    raw_line.startswith("config firewall policy"):
 
                 section_type_base = raw_line.split()[-1]
                 i += 1
@@ -1012,6 +1057,15 @@ class Fortigate_NAT_Parser:
                                 nat_type = "Fortinet Central SNAT"
                                 real_iface = "inside"
                                 mapped_iface = "outside"
+                            elif section_type_base == "policy":
+                                # Проверяем, включен ли SNAT в обычной политике
+                                if "nat-ippool" in block_text.lower() or "nat enable" in block_text.lower():
+                                    nat_type = "Fortinet Firewall Policy (SNAT)"
+                                    real_iface = "inside"
+                                    mapped_iface = "outside"
+                                else:
+                                    i = j - 1
+                                    continue  # Пропускаем политики без NAT
                             else:
                                 nat_type = "Fortinet NAT Rule"
                                 real_iface = "inside"
@@ -1031,7 +1085,6 @@ class Fortigate_NAT_Parser:
             i += 1
 
         return rules
-
     def rule_matches_query(self, rule, query_str: str) -> bool:
         """Интеллектуальный поиск: игнорируем комментарии, проверяем только реальные параметры"""
         if not query_str or query_str.lower() == "any":
@@ -1089,19 +1142,36 @@ class Fortigate_NAT_Parser:
             return match_found
 
         # 2. Проверка по IP / подсетям (тоже по очищенному тексту без комментариев)
+            # 2. Проверка по IP / подсетям (тоже по очищенному тексту без комментариев)
         try:
-            target_net = ipaddress.ip_network(query_lower, strict=False)
-            words = clean_block_text.replace('"', ' ').replace("'", ' ').split()
-            for word in words:
-                try:
-                    word_net = ipaddress.ip_network(word, strict=False)
-                    if target_net.overlaps(word_net):
-                        return True
-                except ValueError:
-                    continue
-            return False
+                target_net = ipaddress.ip_network(query_lower, strict=False)
+                words = clean_block_text.replace('"', ' ').replace("'", ' ').split()
+
+                # Прямая проверка вхождения IP в тексте правила
+                for word in words:
+                    try:
+                        word_net = ipaddress.ip_network(word, strict=False)
+                        if target_net.overlaps(word_net):
+                            return True
+                    except ValueError:
+                        continue
+
+                # Проверка через привязанные IP-пулы (ippool)
+                for word in words:
+                    if word in self.ippools:
+                        pool = self.ippools[word]
+                        try:
+                            p_start = ipaddress.ip_address(pool["startip"])
+                            p_end = ipaddress.ip_address(pool["endip"])
+                            if p_start <= target_net.network_address <= p_end or \
+                                    p_start <= target_net.broadcast_address <= p_end:
+                                return True
+                        except Exception:
+                            pass
+
+                return False
         except ValueError:
-            pass
+                pass
 
         # 3. Общий текстовый поиск (для имен объектов, интерфейсов и т.д.)
         if query_lower in clean_block_text:
@@ -1815,8 +1885,7 @@ class Detail_FXOS_Parser:
         }
 
 
-import re
-from unpack_nat_parser import CiscoASA_NAT_Parser
+
 from unpack_group_parser import CiscoASAParserSVC  # Импортируем ваш сервисный класс для ASA
 
 
@@ -1888,6 +1957,7 @@ class Detail_ASA_Parser:
 
             # 2. Короткий Object NAT / PAT (внутри object network)
                     # 2. Короткий Object NAT / PAT (внутри object network)
+                        # 2. Короткий Object NAT / PAT (внутри object network)
             else:
                         obj_name = ""
                         if target_rule:
@@ -1905,12 +1975,42 @@ class Detail_ASA_Parser:
                                 if line_str.startswith("nat (") or line_str.startswith("access-list"):
                                     break
 
-                        # Original Source — это имя объекта (например, подсеть 10.144.251.0/24),
-                        # которое функция resolve_obj красиво распакует через group_parser
-                        src_orig = obj_name if obj_name else (
-                            f"interface ({real_interface})" if real_interface else "interface")
+                        # Извлекаем протокол из строки nat (если есть service tcp/udp)
+                        proto = ""
+                        if "service" in raw_line.lower():
+                            parts_raw = raw_line.split()
+                            try:
+                                s_idx = parts_raw.index("service")
+                                if s_idx + 1 < len(parts_raw):
+                                    proto = parts_raw[s_idx + 1].lower()
+                            except Exception:
+                                pass
 
-                        # Translated Source — то, что идет после слова static или dynamic
+                        # 1. ОБРАБОТКА ORIGINAL SOURCE (с поддержкой маски, порта и протокола)
+                        if obj_name and "->" in obj_name:
+                            clean_name = obj_name.split()[-1] if "object" in obj_name.lower() else obj_name
+                            left_side = clean_name.split("->")[0]  # Например: PAT_10.144.201.211:2123
+
+                            if ":" in left_side and not left_side.startswith("http"):
+                                parts_side = left_side.rsplit(":", 1)
+                                ip_part = parts_side[0]
+                                port_part = parts_side[1]
+
+                                ip_match = re.search(r'\d{1,3}(?:\.\d{1,3}){3}', ip_part)
+                                if ip_match and port_part.isdigit():
+                                    # Красивый вид с /32, портом и протоколом для симметрии
+                                    proto_suffix = f" ({proto})" if proto else ""
+                                    src_orig = f"{ip_match.group(0)}/32:{port_part}{proto_suffix}"
+                                else:
+                                    src_orig = left_side
+                            else:
+                                ip_match = re.search(r'\d{1,3}(?:\.\d{1,3}){3}', left_side)
+                                src_orig = f"{ip_match.group(0)}/32" if ip_match else left_side
+                        else:
+                            src_orig = obj_name if obj_name else (
+                                f"interface ({real_interface})" if real_interface else "interface")
+
+                        # 2. ОБРАБОТКА TRANSLATED SOURCE (с добавлением /32 и протокола)
                         parts = raw_line.split()
                         try:
                             if "static" in raw_line.lower():
@@ -1920,23 +2020,26 @@ class Detail_ASA_Parser:
                                     if "service" in raw_line.lower():
                                         s_idx = parts.index("service")
                                         if s_idx + 3 < len(parts):
-                                            proto = parts[s_idx + 1]
                                             port_trans = parts[s_idx + 3]
-                                            src_trans = f"{trans_ip}:{port_trans} ({proto})"
+                                            proto_suffix = f" ({proto})" if proto else ""
+                                            # Теперь здесь тоже есть /32 для полного единообразия
+                                            src_trans = f"{trans_ip}/32:{port_trans}{proto_suffix}"
                                         else:
-                                            src_trans = trans_ip
+                                            src_trans = f"{trans_ip}/32"
                                     else:
-                                        src_trans = trans_ip
+                                        src_trans = f"{trans_ip}/32"
                             elif "dynamic" in raw_line.lower():
                                 dyn_idx = parts.index("dynamic")
                                 if dyn_idx + 1 < len(parts):
-                                    src_trans = parts[dyn_idx + 1]  # Здесь подтянется 83.239.46.162
+                                    trans_ip = parts[dyn_idx + 1]
+                                    src_trans = f"{trans_ip}/32"
                         except Exception:
                             pass
         except Exception:
             pass
 
         # Функция рекурсивной распаковки объектов и групп через CiscoASAParserSVC
+            # Функция рекурсивной распаковки объектов и групп через CiscoASAParserSVC
             # Функция рекурсивной распаковки объектов и групп через CiscoASAParserSVC
         def resolve_obj(obj_name, is_translated_side=False):
                 obj_str = str(obj_name).strip()
@@ -1959,9 +2062,10 @@ class Detail_ASA_Parser:
                 res = []
                 for item in unpacked:
                     if isinstance(item, dict):
-                        # Безусловно игнорируем любые элементы, содержащие строки nat (...)
-                        text_val = str(item.get("text", "")).strip()
-                        if text_val.startswith("nat ("):
+                        text_val = str(item.get("text", "")).strip().lower()
+
+                        # Игнорируем строки nat (...) и любые описания description
+                        if text_val.startswith("nat (") or text_val.startswith("description"):
                             continue
 
                         if item.get("type") == "object_ref":
@@ -1969,19 +2073,21 @@ class Detail_ASA_Parser:
                             sub_unpacked = self.group_parser.get_object_group(sub_name)
                             for sub_item in sub_unpacked:
                                 if isinstance(sub_item, dict):
-                                    sub_text = str(sub_item.get("text", "")).strip()
-                                    if sub_text.startswith("nat ("):
+                                    sub_text = str(sub_item.get("text", "")).strip().lower()
+                                    if sub_text.startswith("nat (") or sub_text.startswith("description"):
                                         continue
                                     net_val = sub_item.get("network") or sub_item.get("text") or sub_item.get("ip")
                                     res.append(str(net_val) if net_val else str(sub_item))
                                 else:
-                                    res.append(str(sub_item))
+                                    sub_str = str(sub_item).strip()
+                                    if not sub_str.lower().startswith("description"):
+                                        res.append(sub_str)
                         else:
                             net_val = item.get("network") or item.get("text") or item.get("ip")
                             res.append(str(net_val) if net_val else str(item))
                     else:
                         item_str = str(item).strip()
-                        if not item_str.startswith("nat ("):
+                        if not item_str.lower().startswith("nat (") and not item_str.lower().startswith("description"):
                             res.append(item_str)
                 return res if res else [obj_str]
         def format_block(unpacked_list):
@@ -1996,5 +2102,1075 @@ class Detail_ASA_Parser:
                 "post_snat": format_block(resolve_obj(src_trans, is_translated_side=True)),
                 "pre_dnat": format_block(resolve_obj(dst_trans, is_translated_side=False)),
                 "post_dnat": format_block(resolve_obj(dst_orig, is_translated_side=False))
+            }
+        }
+
+
+from unpack_group_parser import CiscoIOSXEParserSVC  # Импортируем ваш сервисный класс для IOS XE
+
+
+
+
+class Detail_IOS_XE_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+        self.group_parser = CiscoIOSXEParserSVC(config_text)
+        self.pools = self.parse_all_pools()
+        self.acls = self.parse_all_acls()
+        self.route_maps = self.parse_all_route_maps()
+
+    def parse_all_pools(self):
+        pools = {}
+        for line in self.lines:
+            line_str = line.strip()
+            if line_str.startswith("ip nat pool "):
+                parts = line_str.split()
+                if len(parts) >= 4:
+                    pool_name = parts[3]
+                    start_ip = parts[4]
+                    end_ip = parts[5] if len(parts) > 5 and not parts[5].startswith("net") and not parts[5].startswith(
+                        "prefix") else start_ip
+                    pools[pool_name] = f"{start_ip} - {end_ip}"
+        return pools
+
+    def parse_all_acls(self):
+        """Парсит как расширенные именованные ACL, так и классические нумерованные access-list"""
+        acls = {}
+        i = 0
+        while i < len(self.lines):
+            line = self.lines[i].strip()
+
+            # 1. Именованные ACL (ip access-list extended / standard <name>)
+            if line.startswith("ip access-list "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    acl_name = parts[3]
+                    acl_rules = []
+                    j = i + 1
+                    while j < len(self.lines):
+                        nxt = self.lines[j]
+                        if not nxt.startswith(" ") and not nxt.startswith("\t"):
+                            break
+                        rule_line = nxt.strip()
+                        if rule_line and not rule_line.startswith("description"):
+                            acl_rules.append(rule_line)
+                        j += 1
+                    acls[acl_name] = acl_rules
+                    i = j - 1
+
+            # 2. Нумерованные ACL (access-list <number> permit/deny ...)
+            elif line.startswith("access-list "):
+                parts = line.split(maxsplit=2)
+                if len(parts) >= 3:
+                    acl_num = parts[1]  # Например: "160"
+                    rule_content = parts[2]  # Например: "permit ip 172.26.0.0 0.0.255.255 any"
+
+                    if acl_num not in acls:
+                        acls[acl_num] = []
+
+                    if rule_content and not rule_content.startswith("description"):
+                        acls[acl_num].append(rule_content)
+            i += 1
+        return acls
+    def parse_all_route_maps(self):
+        """Парсит route-map и находит привязанные ACL через match ip address"""
+        route_maps = {}
+        i = 0
+        while i < len(self.lines):
+            line = self.lines[i].strip()
+            if line.startswith("route-map "):
+                parts = line.split()
+                if len(parts) >= 2:
+                    rm_name = parts[1]
+                    match_acls = []
+                    j = i + 1
+                    while j < len(self.lines):
+                        nxt = self.lines[j]
+                        if not nxt.startswith(" ") and not nxt.startswith("\t"):
+                            break
+                        r_line = nxt.strip()
+                        if r_line.startswith("match ip address"):
+                            acl_parts = r_line.split()
+                            if len(acl_parts) >= 3:
+                                match_acls.extend(acl_parts[3:])
+                        j += 1
+                    route_maps[rm_name] = match_acls
+                    i = j - 1
+            i += 1
+        return route_maps
+
+    def get_details(self, line_num: int):
+        # (Маппинг строки оставляем как есть, через nat_lines_map, как мы отладили ранее)
+        nat_lines_map = []
+        for idx, l in enumerate(self.lines):
+            l_str = l.strip()
+            if "ip nat" in l_str.lower() and "source" in l_str.lower():
+                nat_lines_map.append((idx + 1, l_str))
+
+        raw_line = ""
+        if 0 <= line_num - 1 < len(self.lines):
+            candidate = self.lines[line_num - 1].strip()
+            if "ip nat" in candidate.lower() and "source" in candidate.lower():
+                raw_line = candidate
+
+        if not raw_line and nat_lines_map:
+            if 0 < line_num <= len(nat_lines_map):
+                _, raw_line = nat_lines_map[line_num - 1]
+            else:
+                _, raw_line = nat_lines_map[0]
+
+        src_orig, src_trans, dst_orig, dst_trans = "", "", "", ""
+
+        try:
+            parts = raw_line.split()
+
+            if "nat" in raw_line.lower() and "source" in raw_line.lower():
+
+                # 1. Портовый Static NAT / PAT
+                if "static" in raw_line.lower() and ("tcp" in raw_line.lower() or "udp" in raw_line.lower()):
+                    try:
+                        static_idx = parts.index("static")
+                        proto = parts[static_idx + 1].lower()
+                        loc_ip = parts[static_idx + 2]
+                        loc_port = parts[static_idx + 3]
+                        glob_ip = parts[static_idx + 4]
+                        glob_port = parts[static_idx + 5]
+
+                        if "inside" in raw_line.lower():
+                            src_orig = f"{loc_ip}/32:{loc_port} ({proto})"
+                            src_trans = f"{glob_ip}/32:{glob_port} ({proto})"
+                        else:
+                            dst_trans = f"{loc_ip}/32:{loc_port} ({proto})"
+                            dst_orig = f"{glob_ip}/32:{glob_port} ({proto})"
+                    except Exception:
+                        pass
+
+                # 2. Обычный IP Static NAT
+                elif "static" in raw_line.lower():
+                    try:
+                        static_idx = parts.index("static")
+                        if static_idx + 2 < len(parts):
+                            inside_ip = parts[static_idx + 1]
+                            outside_ip = parts[static_idx + 2]
+
+                            if "inside" in raw_line.lower():
+                                src_orig = f"{inside_ip}/32"
+                                src_trans = f"{outside_ip}/32"
+                            elif "outside" in raw_line.lower():
+                                dst_trans = f"{inside_ip}/32"
+                                dst_orig = f"{outside_ip}/32"
+                    except Exception:
+                        pass
+
+                # 3. Dynamic NAT через ACL и Pool (direct list)
+                elif "list" in raw_line.lower() and "pool" in raw_line.lower():
+                    try:
+                        list_idx = parts.index("list")
+                        pool_idx = parts.index("pool")
+                        acl_name = parts[list_idx + 1]
+                        pool_name = parts[pool_idx + 1]
+
+                        if acl_name in self.acls:
+                            src_orig = "\n".join(self.acls[acl_name])
+                        else:
+                            src_orig = acl_name
+
+                        if pool_name in self.pools:
+                            src_trans = f"Pool [{pool_name}]: {self.pools[pool_name]}"
+                        else:
+                            src_trans = pool_name
+                    except Exception:
+                        pass
+
+                # 4. Dynamic NAT через route-map и Pool (НОВЫЙ БЛОК)
+                        # 4. Dynamic NAT через route-map и Pool
+                elif "route-map" in raw_line.lower() and "pool" in raw_line.lower():
+                        try:
+                            rm_idx = parts.index("route-map")
+                            pool_idx = parts.index("pool")
+                            rm_name = parts[rm_idx + 1]
+                            pool_name = parts[pool_idx + 1]
+
+                            # Достаем ACL через route-map
+                            acl_names = self.route_maps.get(rm_name, [])
+                            resolved_rules = []
+                            for a_name in acl_names:
+                                if a_name in self.acls:
+                                    resolved_rules.extend(self.acls[a_name])
+                                else:
+                                    resolved_rules.append(f"ACL: {a_name}")
+
+                            src_orig = "\n".join(resolved_rules) if resolved_rules else f"Route-map: {rm_name}"
+
+                            # Достаем пул
+                            if pool_name in self.pools:
+                                src_trans = f"Pool [{pool_name}]: {self.pools[pool_name]}"
+                            else:
+                                src_trans = pool_name
+                        except Exception:
+                            pass
+
+                    # 5. Dynamic NAT / PAT через route-map и Interface (НОВЫЙ БЛОК)
+                elif "route-map" in raw_line.lower() and "interface" in raw_line.lower():
+                    try:
+                        rm_idx = parts.index("route-map")
+                        iface_idx = parts.index("interface")
+                        rm_name = parts[rm_idx + 1]
+                        iface_name = parts[iface_idx + 1]
+
+                        # Достаем ACL через route-map
+                        acl_names = self.route_maps.get(rm_name, [])
+                        resolved_rules = []
+                        for a_name in acl_names:
+                            if a_name in self.acls:
+                                resolved_rules.extend(self.acls[a_name])
+                            else:
+                                resolved_rules.append(f"ACL: {a_name}")
+
+                        src_orig = "\n".join(resolved_rules) if resolved_rules else f"Route-map: {rm_name}"
+
+                        # Для translated подставляем интерфейс (с учетом overload, если есть)
+                        overload_str = " overload" if "overload" in raw_line.lower() else ""
+                        src_trans = f"dynamic interface ({iface_name}){overload_str}"
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        def format_block(val):
+            if not val:
+                return "—"
+            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+            return "\n".join(clean_lines) if clean_lines else "—"
+
+        return {
+            "forms": {
+                "pre_snat": format_block(src_orig),
+                "post_snat": format_block(src_trans),
+                "pre_dnat": format_block(dst_trans),
+                "post_dnat": format_block(dst_orig)
+            }
+        }
+
+
+
+class Detail_IOS_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+        self.pools = self.parse_all_pools()
+        self.acls = self.parse_all_acls()
+
+    def parse_all_pools(self):
+        pools = {}
+        for line in self.lines:
+            line_str = line.strip()
+            if line_str.startswith("ip nat pool "):
+                parts = line_str.split()
+                if len(parts) >= 4:
+                    pool_name = parts[3]
+                    start_ip = parts[4]
+                    end_ip = parts[5] if len(parts) > 5 and not parts[5].startswith("net") and not parts[5].startswith(
+                        "prefix") else start_ip
+                    pools[pool_name] = f"{start_ip} - {end_ip}"
+        return pools
+
+    def parse_all_acls(self):
+        """Парсит как именованные ACL, так и плоские нумерованные access-list классического IOS"""
+        acls = {}
+        i = 0
+        while i < len(self.lines):
+            line = self.lines[i].strip()
+
+            # 1. Именованные ACL с отступами (ip access-list extended ...)
+            if line.startswith("ip access-list "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    acl_name = parts[3]
+                    acl_rules = []
+                    j = i + 1
+                    while j < len(self.lines):
+                        nxt = self.lines[j]
+                        if not nxt.startswith(" ") and not nxt.startswith("\t"):
+                            break
+                        rule_line = nxt.strip()
+                        if rule_line and not rule_line.startswith("description"):
+                            acl_rules.append(rule_line)
+                        j += 1
+                    acls[acl_name] = acl_rules
+                    i = j - 1
+
+            # 2. Плоские access-list классического IOS (например: access-list 102 permit ... или access-list name permit ...)
+            elif line.startswith("access-list "):
+                parts = line.split(maxsplit=2)
+                if len(parts) >= 3:
+                    acl_key = parts[1]  # Может быть числом ("102") или именем ("as12389_nat")
+                    rule_content = parts[2]  # "permit ip ..."
+
+                    if acl_key not in acls:
+                        acls[acl_key] = []
+
+                    if rule_content and not rule_content.startswith("description"):
+                        acls[acl_key].append(rule_content)
+            i += 1
+        return acls
+
+    def get_details(self, line_num: int):
+        nat_lines_map = []
+        for idx, l in enumerate(self.lines):
+            l_str = l.strip()
+            if "ip nat" in l_str.lower() and "source" in l_str.lower():
+                nat_lines_map.append((idx + 1, l_str))
+
+        raw_line = ""
+        if 0 <= line_num - 1 < len(self.lines):
+            candidate = self.lines[line_num - 1].strip()
+            if "ip nat" in candidate.lower() and "source" in candidate.lower():
+                raw_line = candidate
+
+        if not raw_line and nat_lines_map:
+            if 0 < line_num <= len(nat_lines_map):
+                _, raw_line = nat_lines_map[line_num - 1]
+            else:
+                _, raw_line = nat_lines_map[0]
+
+        src_orig, src_trans, dst_orig, dst_trans = "", "", "", ""
+
+        try:
+            parts = raw_line.split()
+
+            if "nat" in raw_line.lower() and "source" in raw_line.lower():
+
+                # 1. Портовый Static NAT / PAT с указанием интерфейса (ПЕРВЫМ, так как он самый специфичный)
+                # Пример: ip nat inside source static tcp 192.168.217.2 55555 interface FastEthernet0.2930 55555
+                if "static" in raw_line.lower() and (
+                        "tcp" in raw_line.lower() or "udp" in raw_line.lower()) and "interface" in raw_line.lower():
+                    try:
+                        static_idx = parts.index("static")
+                        proto = parts[static_idx + 1].lower()
+                        loc_ip = parts[static_idx + 2]
+                        loc_port = parts[static_idx + 3]
+
+                        iface_idx = parts.index("interface")
+                        iface_name = parts[iface_idx + 1]
+                        glob_port = parts[iface_idx + 2] if iface_idx + 2 < len(parts) and parts[
+                            iface_idx + 2].isdigit() else loc_port
+
+                        if "inside" in raw_line.lower():
+                            src_orig = f"{loc_ip}/32:{loc_port} ({proto})"
+                            src_trans = f"interface ({iface_name}):{glob_port} ({proto})"
+                        else:
+                            dst_trans = f"{loc_ip}/32:{loc_port} ({proto})"
+                            dst_orig = f"interface ({iface_name}):{glob_port} ({proto})"
+                    except Exception:
+                        pass
+
+                # 2. Обычный Портовый Static NAT / PAT между IP-адресами
+                # Пример: ip nat inside source static tcp 192.168.0.4 10001 85.113.204.98 10001 ...
+                elif "static" in raw_line.lower() and ("tcp" in raw_line.lower() or "udp" in raw_line.lower()):
+                    try:
+                        static_idx = parts.index("static")
+                        proto = parts[static_idx + 1].lower()
+                        loc_ip = parts[static_idx + 2]
+                        loc_port = parts[static_idx + 3]
+                        glob_ip = parts[static_idx + 4]
+                        glob_port = parts[static_idx + 5]
+
+                        if "inside" in raw_line.lower():
+                            src_orig = f"{loc_ip}/32:{loc_port} ({proto})"
+                            src_trans = f"{glob_ip}/32:{glob_port} ({proto})"
+                        else:
+                            dst_trans = f"{loc_ip}/32:{loc_port} ({proto})"
+                            dst_orig = f"{glob_ip}/32:{glob_port} ({proto})"
+                    except Exception:
+                        pass
+
+                # 3. Обычный IP Static NAT (с поддержкой extendable и mapping-id)
+                # Пример: ip nat inside source static 172.17.206.251 10.165.100.4 extendable
+                elif "static" in raw_line.lower():
+                    try:
+                        static_idx = parts.index("static")
+                        if static_idx + 2 < len(parts):
+                            inside_ip = parts[static_idx + 1]
+                            outside_ip = parts[static_idx + 2]
+
+                            if re.match(r'^\d{1,3}(\.\d{1,3}){3}$', inside_ip) and re.match(r'^\d{1,3}(\.\d{1,3}){3}$',
+                                                                                            outside_ip):
+                                if "inside" in raw_line.lower():
+                                    src_orig = f"{inside_ip}/32"
+                                    src_trans = f"{outside_ip}/32"
+                                elif "outside" in raw_line.lower():
+                                    dst_trans = f"{inside_ip}/32"
+                                    dst_orig = f"{outside_ip}/32"
+                    except Exception:
+                        pass
+
+                # 4. Dynamic NAT / PAT через список доступа (list) и Интерфейс (interface ... overload)
+                elif "list" in raw_line.lower() and "interface" in raw_line.lower():
+                    try:
+                        list_idx = parts.index("list")
+                        iface_idx = parts.index("interface")
+                        acl_key = parts[list_idx + 1]
+                        iface_name = parts[iface_idx + 1]
+
+                        if acl_key in self.acls:
+                            src_orig = "\n".join(self.acls[acl_key])
+                        else:
+                            src_orig = f"ACL: {acl_key}"
+
+                        overload_str = " overload" if "overload" in raw_line.lower() else ""
+                        src_trans = f"dynamic interface ({iface_name}){overload_str}"
+                    except Exception:
+                        pass
+
+                # 5. Dynamic NAT через список доступа (list) и Пул (pool)
+                elif "list" in raw_line.lower() and "pool" in raw_line.lower():
+                    try:
+                        list_idx = parts.index("list")
+                        pool_idx = parts.index("pool")
+                        acl_key = parts[list_idx + 1]
+                        pool_name = parts[pool_idx + 1]
+
+                        if acl_key in self.acls:
+                            src_orig = "\n".join(self.acls[acl_key])
+                        else:
+                            src_orig = f"ACL: {acl_key}"
+
+                        if pool_name in self.pools:
+                            src_trans = f"Pool [{pool_name}]: {self.pools[pool_name]}"
+                        else:
+                            src_trans = pool_name
+                    except Exception:
+                        pass
+
+        except Exception:
+            pass
+
+        def format_block(val):
+            if not val:
+                return "—"
+            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+            return "\n".join(clean_lines) if clean_lines else "—"
+
+        return {
+            "forms": {
+                "pre_snat": format_block(src_orig),
+                "post_snat": format_block(src_trans),
+                "pre_dnat": format_block(dst_trans),
+                "post_dnat": format_block(dst_orig)
+            }
+        }
+
+
+class Detail_FortiOS_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+
+    def _find_address_subnet(self, addr_name: str, visited=None) -> list:
+        """Рекурсивно ищет IP/подсети для объекта или группы объектов (addrgrp)"""
+        if visited is None:
+            visited = set()
+        clean_name = addr_name.strip('"\'')
+        if clean_name.lower() in visited or clean_name.lower() == "all":
+            if clean_name.lower() == "all":
+                return ["all"]
+            return []
+        visited.add(clean_name.lower())
+
+        resolved_ips = []
+        i = 0
+        n = len(self.lines)
+
+        while i < n:
+            line = self.lines[i].strip()
+
+            # 1. Проверяем, одиночный ли это адрес (config firewall address)
+            if line.startswith("config firewall address"):
+                i += 1
+                while i < n:
+                    sub = self.lines[i].strip()
+                    if sub == "end":
+                        break
+                    if sub.startswith("edit ") and clean_name in sub:
+                        subnet_val = ""
+                        j = i + 1
+                        while j < n:
+                            nxt = self.lines[j].strip()
+                            if nxt in ("next", "end") or nxt.startswith("edit "):
+                                break
+                            if nxt.startswith("set subnet"):
+                                parts = nxt.split()
+                                if len(parts) >= 4:
+                                    ip = parts[2]
+                                    mask = parts[3]
+                                    cidr = self._mask_to_cidr(mask)
+                                    subnet_val = f"{ip}{cidr}" if cidr else f"{ip} {mask}"
+                                elif len(parts) == 3:
+                                    subnet_val = f"{parts[2]}/32"
+                            j += 1
+                        if subnet_val:
+                            resolved_ips.append(subnet_val)
+                    i += 1
+
+            # 2. Проверяем, группа ли это адресов (config firewall addrgrp)
+            elif line.startswith("config firewall addrgrp"):
+                i += 1
+                while i < n:
+                    sub = self.lines[i].strip()
+                    if sub == "end":
+                        break
+                    if sub.startswith("edit ") and clean_name in sub:
+                        group_members = []
+                        j = i + 1
+                        while j < n:
+                            nxt = self.lines[j].strip()
+                            if nxt in ("next", "end") or nxt.startswith("edit "):
+                                break
+                            if nxt.startswith("set member"):
+                                found_members = re.findall(r'"([^"]+)"', nxt)
+                                if not found_members:
+                                    found_members = nxt.split()[2:]
+                                group_members.extend(found_members)
+                            j += 1
+
+                        # Рекурсивно раскрываем каждого участника группы
+                        for mem in group_members:
+                            resolved_ips.extend(self._find_address_subnet(mem, visited))
+                    i += 1
+            i += 1
+
+        if not resolved_ips:
+            resolved_ips.append(addr_name)
+
+        return resolved_ips
+
+    def _mask_to_cidr(self, mask: str) -> str:
+        """Вспомогательный метод перевода маски подсети в CIDR"""
+        mask_map = {
+            "255.255.255.255": "/32", "255.255.255.254": "/31", "255.255.255.252": "/30",
+            "255.255.255.248": "/29", "255.255.255.244": "/28", "255.255.255.224": "/27",
+            "255.255.255.192": "/26", "255.255.255.128": "/25", "255.255.255.0": "/24",
+            "255.255.254.0": "/23", "255.255.252.0": "/22", "255.255.240.0": "/20",
+            "255.255.224.0": "/19", "255.255.192.0": "/18", "255.255.128.0": "/17",
+            "255.255.0.0": "/16", "255.254.0.0": "/15", "255.252.0.0": "/14",
+            "255.240.0.0": "/12", "255.224.0.0": "/11", "255.192.0.0": "/10",
+            "255.128.0.0": "/9", "255.0.0.0": "/8"
+        }
+        return mask_map.get(mask, "")
+
+    def _find_ippool_range(self, pool_name: str) -> str:
+        """Ищет диапазон IP для пула и возвращает строго в формате pool range: {startip} - {endip}"""
+        clean_name = pool_name.strip('"\'')
+        i = 0
+        n = len(self.lines)
+        while i < n:
+            line = self.lines[i].strip()
+            if line.startswith("config firewall ippool"):
+                i += 1
+                while i < n:
+                    sub = self.lines[i].strip()
+                    if sub == "end":
+                        break
+                    if sub.startswith("edit ") and clean_name in sub:
+                        start_ip, end_ip = "", ""
+                        j = i + 1
+                        while j < n:
+                            nxt = self.lines[j].strip()
+                            if nxt in ("next", "end") or nxt.startswith("edit "):
+                                break
+                            if nxt.startswith("set startip"):
+                                parts = nxt.split()
+                                if len(parts) > 2:
+                                    start_ip = parts[2].strip('"\'')
+                            if nxt.startswith("set endip"):
+                                parts = nxt.split()
+                                if len(parts) > 2:
+                                    end_ip = parts[2].strip('"\'')
+                            j += 1
+
+                        if start_ip:
+                            # Используем end_ip если он есть, иначе дублируем start_ip
+                            actual_end = end_ip if end_ip else start_ip
+                            return f"pool range: {start_ip} - {actual_end}"
+                    i += 1
+            i += 1
+
+        return f"pool range: {clean_name} - {clean_name}"
+    def _find_service_ports(self, svc_name: str) -> list:
+        """Локально ищет порты кастомного сервиса Fortinet с указанием протокола"""
+        clean_name = svc_name.strip('"\'')
+        i = 0
+        n = len(self.lines)
+        found_entries = []
+        while i < n:
+            line = self.lines[i].strip()
+            if line.startswith("config firewall service custom"):
+                i += 1
+                while i < n:
+                    sub = self.lines[i].strip()
+                    if sub == "end":
+                        break
+                    if sub.startswith(f'edit "{clean_name}"') or sub.startswith(f"edit {clean_name}"):
+                        j = i + 1
+                        while j < n:
+                            nxt = self.lines[j].strip()
+                            if nxt in ("next", "end") or nxt.startswith("edit "):
+                                break
+                            if "tcp-portrange" in nxt.lower():
+                                parts = nxt.split()
+                                if len(parts) > 2:
+                                    for p in parts[2:]:
+                                        found_entries.append(f"tcp/{p.strip('\"')}")
+                            if "udp-portrange" in nxt.lower():
+                                parts = nxt.split()
+                                if len(parts) > 2:
+                                    for p in parts[2:]:
+                                        found_entries.append(f"udp/{p.strip('\"')}")
+                            j += 1
+                    i += 1
+            i += 1
+
+        if not found_entries:
+            if clean_name.isdigit():
+                found_entries.append(f"tcp/{clean_name}")
+            else:
+                found_entries.append(clean_name)
+
+        return found_entries
+
+    def get_details(self, line_num: int):
+        edits = []
+        i = 0
+        while i < len(self.lines):
+            line = self.lines[i].strip()
+            if line.startswith("edit "):
+                edit_start_idx = i + 1
+                edit_line_text = line
+                edit_block_lines = []
+
+                j = i + 1
+                while j < len(self.lines):
+                    nxt = self.lines[j].strip()
+                    if nxt.startswith("edit ") or nxt == "next" or nxt == "end":
+                        break
+                    if nxt.startswith("set "):
+                        edit_block_lines.append(nxt)
+                    j += 1
+
+                edits.append({
+                    "file_line": edit_start_idx,
+                    "title": edit_line_text,
+                    "lines": edit_block_lines
+                })
+                i = j - 1
+            i += 1
+
+        target_edit = None
+        for ed in edits:
+            if ed["file_line"] == line_num:
+                target_edit = ed
+                break
+
+        if not target_edit and edits:
+            if 0 < line_num <= len(edits):
+                target_edit = edits[line_num - 1]
+            else:
+                target_edit = edits[0]
+
+        src_orig, src_trans, dst_orig, dst_trans = "", "", "", ""
+
+        if target_edit:
+            params = {}
+            for l in target_edit["lines"]:
+                clean_l = l[4:].strip()
+                parts = clean_l.split(maxsplit=1)
+                if len(parts) >= 2:
+                    key = parts[0]
+                    val = parts[1].strip('"')
+                    params[key] = val
+                elif len(parts) == 1:
+                    params[parts[0]] = True
+
+            # 1. Обработка Virtual IP (VIP / DNAT)
+            if "extip" in params or "mappedip" in params:
+                ext_ip = params.get("extip", "—")
+                mapped_ip = params.get("mappedip", "—")
+                mapped_port = params.get("mappedport", "")
+
+                services = []
+                for l in target_edit["lines"]:
+                    if l.startswith("set service "):
+                        found_Svcs = re.findall(r'"([^"]+)"', l)
+                        services.extend(found_Svcs)
+
+                raw_ext_ports = []
+                if services:
+                    for s in services:
+                        resolved = self._find_service_ports(s)
+                        for r in resolved:
+                            if r not in raw_ext_ports:
+                                raw_ext_ports.append(r)
+                elif mapped_port:
+                    raw_ext_ports.append(f"tcp/{mapped_port}")
+
+                all_ports_ext = raw_ext_ports
+
+                all_ports_mapped = []
+                if mapped_port:
+                    for r in raw_ext_ports:
+                        proto = r.split('/')[0] if '/' in r else 'tcp'
+                        mapped_item = f"{proto}/{mapped_port}"
+                        if mapped_item not in all_ports_mapped:
+                            all_ports_mapped.append(mapped_item)
+                else:
+                    all_ports_mapped = raw_ext_ports
+
+                ext_port_str = f" : {', '.join(all_ports_ext)}" if all_ports_ext else ""
+                map_port_str = f" : {', '.join(all_ports_mapped)}" if all_ports_mapped else ""
+
+                dst_orig = f"{ext_ip}{ext_port_str}"
+                dst_trans = f"{mapped_ip}{map_port_str}"
+
+            # 2. Обработка Firewall Policy с SNAT (Pool / PAT)
+            elif "nat-ippool" in params or "orig-addr" in params or "src-addr" in params:
+                orig_addrs = []
+                for l in target_edit["lines"]:
+                    if l.startswith("set orig-addr") or l.startswith("set src-addr"):
+                        found_addrs = re.findall(r'"([^"]+)"', l)
+                        orig_addrs.extend(found_addrs)
+
+                resolved_orig = []
+                for addr in orig_addrs:
+                    resolved_orig.extend(self._find_address_subnet(addr))
+
+                unique_orig = []
+                for o in resolved_orig:
+                    if o not in unique_orig:
+                        unique_orig.append(o)
+
+                src_orig = "\n".join(unique_orig) if unique_orig else params.get("orig-addr", "—")
+
+                dst_addrs = []
+                for l in target_edit["lines"]:
+                    if l.startswith("set dst-addr"):
+                        found_daddrs = re.findall(r'"([^"]+)"', l)
+                        dst_addrs.extend(found_daddrs)
+
+                if not dst_addrs:
+                    dst_addrs = ["all"]
+
+                resolved_dst = []
+                for d in dst_addrs:
+                    resolved_dst.extend(self._find_address_subnet(d))
+
+                unique_dst = []
+                for d in resolved_dst:
+                    if d not in unique_dst:
+                        unique_dst.append(d)
+
+                dst_val = "\n".join(unique_dst) if unique_dst else "all"
+
+                dst_orig = dst_val
+                dst_trans = dst_val
+
+                nat_pool = params.get("nat-ippool", "")
+                if nat_pool:
+                    pool_range = self._find_ippool_range(nat_pool)
+                    src_trans = f"{pool_range}"
+                else:
+                    src_trans = "Interface IP (PAT)"
+
+        def format_block(val):
+            if not val:
+                return "—"
+            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+            return "\n".join(clean_lines) if clean_lines else "—"
+
+        return {
+            "forms": {
+                "pre_snat": format_block(src_orig),
+                "post_snat": format_block(src_trans),
+                "pre_dnat": format_block(dst_trans),
+                "post_dnat": format_block(dst_orig)
+            }
+        }
+
+
+import re
+
+
+class Detail_Huawei_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+
+    def _find_huawei_address_set(self, set_name: str, visited=None) -> list:
+        """Рекурсивно точечно ищет IP/подсети в ip address-set Huawei без захвата чужих похожих имен"""
+        if visited is None:
+            visited = set()
+        clean_name = set_name.strip('"\'')
+
+        if clean_name.lower() in visited or clean_name.lower() in ("any", "all", "trust", "untrust", "dmz", "local"):
+            return []
+        visited.add(clean_name.lower())
+
+        resolved_ips = []
+        i = 0
+        n = len(self.lines)
+
+        while i < n:
+            line = self.lines[i].strip()
+            if line.startswith("ip address-set"):
+                # Строго разбиваем строку, чтобы убедиться, что имя сета совпадает точь-в-точь
+                parts = line.split()
+                # Обычно формат: ip address-set <name> [type ...]
+                if len(parts) >= 3:
+                    set_id_name = parts[2].strip('"\'')
+                    if set_id_name.lower() == clean_name.lower():
+                        j = i + 1
+                        while j < n:
+                            nxt = self.lines[j].strip()
+                            # Если начался следующий блок или пустая строка далеко
+                            if nxt.startswith("ip address-set") or nxt.startswith("nat ") or nxt.startswith("rule "):
+                                break
+
+                            if nxt.startswith("address "):
+                                addr_parts = nxt.split()
+                                if len(addr_parts) >= 5:
+                                    ip = addr_parts[2]
+                                    mask_val = addr_parts[4]
+                                    if mask_val.isdigit():
+                                        subnet_val = f"{ip}/{mask_val}"
+                                    else:
+                                        cidr = self._mask_to_cidr(mask_val)
+                                        subnet_val = f"{ip}{cidr}" if cidr else f"{ip} {mask_val}"
+                                    resolved_ips.append(subnet_val)
+
+                            if "member" in nxt.lower():
+                                found_members = re.findall(r'"([^"]+)"', nxt)
+                                for mem in found_members:
+                                    resolved_ips.extend(self._find_huawei_address_set(mem, visited))
+
+                            j += 1
+            i += 1
+
+        if not resolved_ips and any(c.isdigit() for c in clean_name):
+            resolved_ips.append(clean_name)
+
+        return resolved_ips
+
+    def _find_huawei_ippool_range(self, pool_name: str) -> str:
+        """Ищет диапазон для nat address-group, раскрывает address-set или возвращает Interface IP (PAT), если секция не задана"""
+        clean_name = pool_name.strip('"\'')
+        i = 0
+        n = len(self.lines)
+
+        found_group = False
+        has_section = False
+        start_ip, end_ip = "", ""
+
+        # 1. Проверяем, есть ли такой nat address-group
+        while i < n:
+            line = self.lines[i].strip()
+            if line.startswith("nat address-group") and clean_name in line:
+                found_group = True
+                j = i + 1
+                while j < n:
+                    nxt = self.lines[j].strip()
+                    if nxt.startswith("section "):
+                        has_section = True
+                        parts = nxt.split()
+                        if len(parts) >= 4:
+                            start_ip = parts[2]
+                            end_ip = parts[3]
+                    if nxt.startswith("nat address-group") or nxt.startswith("ip address-set") or nxt.startswith(
+                            "rule "):
+                        break
+                    j += 1
+            i += 1
+
+        if found_group:
+            if has_section and start_ip:
+                actual_end = end_ip if end_ip else start_ip
+                return f"pool range: {start_ip} - {actual_end}"
+            else:
+                # Группа есть, но секция не указана -> это PAT на интерфейс
+                return "Interface IP (PAT)"
+
+        # 2. Если это не nat address-group, проверяем, не address-set ли это
+        resolved_as = self._find_huawei_address_set(clean_name)
+        if resolved_as:
+            return "\n".join(resolved_as)
+
+        return f"pool range: {clean_name} - {clean_name}"
+    def _mask_to_cidr(self, mask: str) -> str:
+        mask_map = {
+            "255.255.255.255": "/32", "255.255.255.254": "/31", "255.255.255.252": "/30",
+            "255.255.255.248": "/29", "255.255.255.244": "/28", "255.255.255.224": "/27",
+            "255.255.255.192": "/26", "255.255.255.128": "/25", "255.255.255.0": "/24",
+            "255.255.254.0": "/23", "255.255.252.0": "/22", "255.255.240.0": "/20",
+            "255.255.224.0": "/19", "255.255.192.0": "/18", "255.255.128.0": "/17",
+            "255.255.0.0": "/16", "255.254.0.0": "/15", "255.252.0.0": "/14",
+            "255.240.0.0": "/12", "255.224.0.0": "/11", "255.192.0.0": "/10",
+            "255.128.0.0": "/9", "255.0.0.0": "/8"
+        }
+        return mask_map.get(mask, "")
+
+    def get_details(self, line_num: int):
+        """Основной метод получения детальной информации о NAT-правиле Huawei по номеру строки"""
+        if not (1 <= line_num <= len(self.lines)):
+            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+
+        target_line = self.lines[line_num - 1].strip()
+
+        src_orig, src_trans, dst_orig, dst_trans = "any", "Interface IP (PAT)", "any", "any"
+
+        # 1. Обработка DNAT (nat server ...)
+
+        if target_line.startswith("nat server"):
+                parts = target_line.split()
+                proto = "tcp"
+                if "protocol" in parts:
+                    p_idx = parts.index("protocol")
+                    if p_idx + 1 < len(parts):
+                        proto = parts[p_idx + 1]
+
+                global_ip, global_port = "—", ""
+                inside_ip, inside_port = "—", ""
+
+                if "global" in parts:
+                    g_idx = parts.index("global")
+                    if g_idx + 1 < len(parts):
+                        global_ip = parts[g_idx + 1]
+                    if g_idx + 2 < len(parts) and not parts[g_idx + 2].startswith("inside"):
+                        global_port = parts[g_idx + 2]
+
+                if "inside" in parts:
+                    i_idx = parts.index("inside")
+                    if i_idx + 1 < len(parts):
+                        inside_ip = parts[i_idx + 1]
+                    if i_idx + 2 < len(parts) and not parts[i_idx + 2].startswith("no-reverse"):
+                        inside_port = parts[i_idx + 2]
+
+                g_port_str = f" : {proto}/{global_port}" if global_port else ""
+                i_port_str = f" : {proto}/{inside_port}" if inside_port else ""
+
+                # Для nat server (DNAT) источник всегда любой (any), так как это входящий трафик
+                src_orig = "any"
+                src_trans = "any"
+
+                dst_orig = f"{global_ip}{g_port_str}"
+                dst_trans = f"{inside_ip}{i_port_str}"
+
+        # 2. Обработка SNAT / Policy (rule name ... с action nat address-group)
+            # 2. Обработка SNAT / Policy (rule name ...)
+
+                # 2. Обработка SNAT / Policy (rule name ...)
+        elif target_line.startswith("rule name") or target_line.startswith(
+                    "nat-policy") or "address-group" in target_line or "source-address" in target_line or "source-zone" in target_line:
+                block_lines = [target_line]
+                j = line_num
+                while j < len(self.lines):
+                    nxt = self.lines[j].strip()
+                    if nxt.startswith("rule name") or nxt.startswith("nat server"):
+                        break
+                    if nxt:
+                        block_lines.append(nxt)
+                    j += 1
+                    if j >= len(self.lines) or j > line_num + 15:
+                        break
+
+                src_addr_name = ""
+                src_zone_name = ""
+                address_group = ""
+                dst_addr_name = ""
+                dst_zone_name = ""
+
+                for bl in block_lines:
+                    if bl.startswith("source-address"):
+                        parts = bl.split()
+                        for idx, p in enumerate(parts):
+                            if p == "address-set" and idx + 1 < len(parts):
+                                src_addr_name = parts[idx + 1]
+                            elif idx == 1 and not src_addr_name:
+                                src_addr_name = p
+                    elif bl.startswith("source-zone"):
+                        parts = bl.split()
+                        if len(parts) > 1:
+                            src_zone_name = parts[1]
+                    elif bl.startswith("destination-address"):
+                        parts = bl.split()
+                        for idx, p in enumerate(parts):
+                            if p == "address-set" and idx + 1 < len(parts):
+                                dst_addr_name = parts[idx + 1]
+                            elif idx == 1 and not dst_addr_name:
+                                dst_addr_name = p
+                    elif bl.startswith("destination-zone"):
+                        parts = bl.split()
+                        if len(parts) > 1:
+                            dst_zone_name = parts[1]
+                    elif "address-group" in bl:
+                        parts = bl.split()
+                        for idx, p in enumerate(parts):
+                            if p == "address-group" and idx + 1 < len(parts):
+                                address_group = parts[idx + 1]
+                    elif "easy-ip" in bl:
+                        address_group = "easy-ip"
+
+                # Источник: если есть address-set, раскрываем его. Если нет, но есть зона — пишем зону!
+                if src_addr_name:
+                    resolved_src = self._find_huawei_address_set(src_addr_name)
+                    src_orig = "\n".join(resolved_src) if resolved_src else f"source-zone: {src_zone_name}"
+                elif src_zone_name:
+                    src_orig = f"source-zone: {src_zone_name}"
+                else:
+                    src_orig = "—"
+
+                # Трансляция источника
+                # if address_group == "easy-ip":
+                #     src_trans = "Interface IP (PAT) [Easy-IP]"
+                # elif address_group:
+                #     src_trans = self._find_huawei_ippool_range(address_group)
+                # else:
+                #     src_trans = "Interface IP (PAT)"
+
+                    # Трансляция источника
+                if address_group == "easy-ip":
+                        # Если известна зона назначения, подставим её для наглядности
+                        if dst_zone_name:
+                            src_trans = f"Interface ({dst_zone_name}) IP (PAT) [Easy-IP]"
+                        else:
+                            src_trans = "Interface IP (PAT) [Easy-IP]"
+                elif address_group:
+                        src_trans = self._find_huawei_ippool_range(address_group)
+                else:
+                        src_trans = "Interface IP (PAT)"
+
+                # Назначение: аналогично для destination
+                if dst_addr_name:
+                    resolved_dst = self._find_huawei_address_set(dst_addr_name)
+                    dst_val = "\n".join(resolved_dst) if resolved_dst else f"destination-zone: {dst_zone_name}"
+                elif dst_zone_name:
+                    dst_val = f"destination-zone: {dst_zone_name}"
+                else:
+                    dst_val = "—"
+
+                dst_orig = dst_val
+                dst_trans = dst_val
+
+        def format_block(val):
+            if not val:
+                return "—"
+            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+            return "\n".join(clean_lines) if clean_lines else "—"
+
+        return {
+            "forms": {
+                "pre_snat": format_block(src_orig),
+                "post_snat": format_block(src_trans),
+                "pre_dnat": format_block(dst_trans),
+                "post_dnat": format_block(dst_orig)
             }
         }

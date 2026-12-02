@@ -991,51 +991,7 @@ class CiscoIOSParser3:
                     matches.append(f"  {rule}")
         return tuple(matches)
 
-    # find_matches = find_acl_matches
 
-    # @classmethod
-    # def from_local_file(
-    #         cls,
-    #         filename,
-    #         src_ip=None,
-    #         dst_ip=None,
-    #         strict_mode=False,
-    #         ignore_src_any=False,
-    #         ignore_dst_any=False,
-    #         src_mask_limit=None,
-    #         dst_mask_limit=None,
-    #         base_dir=base_dir,
-    #         encoding="utf-8"
-    # ):
-    #     if os.path.exists(filename) and os.path.isfile(filename):
-    #         target_path = filename
-    #     else:
-    #         base_dir = base_dir or os.getcwd()
-    #         target_path = None
-    #         target_name = os.path.basename(filename)
-    #         for root, _, files in os.walk(base_dir):
-    #             if target_name in files:
-    #                 target_path = os.path.join(root, target_name)
-    #                 break
-    #
-    #     if not target_path:
-    #         return tuple()
-    #
-    #     try:
-    #         with open(target_path, "r", encoding=encoding, errors="ignore") as f:
-    #             config_text = f.read()
-    #         parser = cls(config_text)
-    #         return parser.find_acl_matches(
-    #             src_ip=src_ip,
-    #             dst_ip=dst_ip,
-    #             strict_mode=strict_mode,
-    #             ignore_src_any=ignore_src_any,
-    #             ignore_dst_any=ignore_dst_any,
-    #             src_mask_limit=src_mask_limit,
-    #             dst_mask_limit=dst_mask_limit
-    #         )
-    #     except Exception:
-    #         return tuple()
 
 
 class CiscoASAParser5:

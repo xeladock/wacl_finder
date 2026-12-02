@@ -134,7 +134,7 @@ async function performNATSearch() {
         resultsContent.innerHTML = '';
 
         if (!data.rules || data.rules.length === 0) {
-            resultsContent.innerHTML = '<div class=><i>Совпадений не найдено.</i></div>';
+            resultsContent.innerHTML = '<div class=><i>Трансляций не найдено.</i></div>';
             return;
         }
 
