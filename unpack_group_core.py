@@ -42,14 +42,16 @@ def get_object_group(device, group):
     # print("vendor is", vendor)
     with open(path, encoding="utf8", errors="ignore") as f:
         config = f.read()
-
-    parser=vm.get(vendor)(config)
-
+    try:
+        parser=vm.get(vendor)(config)
+    except:
+        # print("parser group is", parser)
+        parser = None
     if not parser:
         return None, None, "Вендор не поддерживается или не имеет функции object-group."
     # output.config(state="disabled")
     objects = parser.get_object_group(group)
-
+    # print("objects is",objects)
     return parser, objects, None
 
 

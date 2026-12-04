@@ -2,12 +2,13 @@
 import os
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+
 from path import DATA_DIR
 from unpack_nat_core import get_object_group
 from fastapi.responses import FileResponse
 # from unpack_nat_core import detect_vendor as dv
 BASE_DIR = DATA_DIR + "/config_files_clear"
-from unpack_nat_parser import Detail_FXOS_Parser, Detail_ASA_Parser,Detail_IOS_XE_Parser,Detail_IOS_Parser, Detail_FortiOS_Parser,Detail_Huawei_Parser
+from unpack_nat_parser import Detail_FXOS_Parser, Detail_ASA_Parser,Detail_IOS_XE_Parser,Detail_IOS_Parser, Detail_FortiOS_Parser,Detail_Huawei_Parser,Detail_Juniper_Parser
 
 
 class NatSearchRequest(BaseModel):
@@ -24,6 +25,7 @@ parser_table={
     "Cisco ASA":Detail_ASA_Parser,
     "Cisco FXOS":Detail_FXOS_Parser,
     "Huawei VRP": Detail_Huawei_Parser,
+    "Juniper Junos": Detail_Juniper_Parser,
 
 }
 
@@ -72,10 +74,7 @@ async def get_nat_exp_page():
 
 
 from exp_nat_parser import parse_device_config, expand_object_name
-from unpack_group_core import find_device_config, vm
-import os
-
-
+from unpack_group_core import find_device_config
 from typing import Union, Optional
 
 

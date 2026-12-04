@@ -107,6 +107,7 @@ async def search_og(data: OGSearchRequest):
     try:
         # Вызываем парсер для устройства
         parser, objects, err = get_object_group(device, group)
+        print("parser is", parser)
 
         if err:
             raise HTTPException(status_code=400, detail=str(err))
