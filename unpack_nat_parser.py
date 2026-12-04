@@ -1292,7 +1292,7 @@ class Juniper_NAT_Parser:
                         block_lower = block_text.lower()
 
                         # ПРАВКА 1: Проверяем наличие source-nat { off; } — если есть, игнорируем правило
-                        if "source-nat" in block_lower and "off;" in block_lower:
+                        if "off;" in block_lower:
                             i = r_idx
                             continue
 
@@ -3579,6 +3579,7 @@ class Detail_Juniper_Parser3:
                 brace_count -= l.count("}")
                 if started and brace_count <= 0:
                     break
+
 
         src_addrs = []
         dst_addrs = []
