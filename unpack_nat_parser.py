@@ -3420,8 +3420,9 @@ class Detail_Juniper_Parser:
 
                 if is_prefix_subblock and l.endswith(";"):
                     pref_val = l.rstrip(";")
-                    if pref_val not in static_nat_prefixes:
-                        static_nat_prefixes.append(pref_val)
+                    if "routing-instance" not in pref_val:
+                        if pref_val not in static_nat_prefixes:
+                            static_nat_prefixes.append(pref_val)
 
         # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
 
