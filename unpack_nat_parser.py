@@ -3174,12 +3174,11 @@ class Detail_Huawei_Parser:
             }
         }
 
-import re
-
 class Detail_Juniper_Parser:
     def __init__(self, config_text: str):
         self.config_text = config_text
         self.lines = config_text.splitlines()
+        self._addr_map, self._set_map = self._parse_address_books_and_sets()
 
     def _find_juniper_pool_content(self, pool_name: str) -> list:
         """Надежный поиск и распаковка пулов Juniper с игнорированием routing-instance"""
@@ -3296,6 +3295,91 @@ class Detail_Juniper_Parser:
                 res.append(val)
         return res
 
+    def _parse_address_books_and_sets(self):
+        """Парсит секции address-book и извлекает соответствия имен адресов и address-set в IP"""
+        addr_map = {}
+        set_map = {}
+        i = 0
+        n = len(self.lines)
+
+        while i < n:
+            line = self.lines[i].strip()
+            if "address-book" in line and "{" in line:
+                # Входим внутрь address-book
+                i += 1
+                brace_count = 1
+                curr_set_name = None
+
+                while i < n and brace_count > 0:
+                    sub = self.lines[i].strip()
+                    if "{" in sub:
+                        brace_count += sub.count("{")
+                        parts = sub.split()
+                        if len(parts) >= 2 and parts[0] == "address-set":
+                            curr_set_name = parts[1].strip('"\'')
+                            set_map[curr_set_name] = []
+                    if "}" in sub:
+                        brace_count -= sub.count("}")
+                        if brace_count <= 0:
+                            break
+                        if curr_set_name and brace_count == 1:
+                            curr_set_name = None
+
+                    # Одиночные address имя ip
+                    if sub.startswith("address ") and sub.endswith(";"):
+                        tokens = sub.replace("address", "").strip("; ").split()
+                        if len(tokens) >= 2:
+                            a_name = tokens[0].strip('"\'')
+                            a_val = tokens[1].strip('"\'')
+                            addr_map[a_name] = [a_val]
+                            if curr_set_name:
+                                set_map[curr_set_name].append(a_name)
+
+                    # Внутри address-set строка с address имя
+                    if curr_set_name and sub.startswith("address ") and sub.endswith(";"):
+                        a_name = sub.replace("address", "").strip("; ").strip('"\'')
+                        if a_name not in set_map[curr_set_name]:
+                            set_map[curr_set_name].append(a_name)
+
+                    i += 1
+            i += 1
+        return addr_map, set_map
+
+    def _resolve_name_or_ip(self, name_or_ip: str, visited=None) -> list:
+        """Рекурсивно резолвит имя адреса или address-set в список IP-адресов"""
+        if visited is None:
+            visited = set()
+
+        clean_name = name_or_ip.strip('"\'')
+        if clean_name in visited:
+            return []
+        visited.add(clean_name)
+
+        # С лету инициализируем словары словарей, если еще не кешировали
+        if not hasattr(self, '_addr_map') or not hasattr(self, '_set_map'):
+            self._addr_map, self._set_map = self._parse_address_books_and_sets()
+
+        # 1. Если это прямой IP/подсеть
+        if "/" in clean_name or (clean_name.count(".") == 3 and clean_name.replace(".", "").isdigit()):
+            return [clean_name]
+
+        # 2. Если это конкретный адрес из address-book
+        if clean_name in self._addr_map:
+            res = []
+            for item in self._addr_map[clean_name]:
+                res.extend(self._resolve_name_or_ip(item, visited))
+            return res
+
+        # 3. Если это address-set (группа адресов)
+        if clean_name in self._set_map:
+            res = []
+            for item in self._set_map[clean_name]:
+                res.extend(self._resolve_name_or_ip(item, visited))
+            return res
+
+        # Если вообще не нашли, возвращаем как есть (чтобы не терять имя)
+        return [clean_name]
+
     def get_details(self, line_num: int):
         if not (1 <= line_num <= len(self.lines)):
             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
@@ -3385,9 +3469,17 @@ class Detail_Juniper_Parser:
                     is_then_block = False
                 continue
 
-            # Разбор секции match
+            # Разбор секции match (плоский и корректный список условий)
             if is_match_block:
-                if "source-address" in l:
+                if "source-address-name" in l:
+                    raw_val = l.replace("source-address-name", "").strip(';[] ')
+                    for token in raw_val.split():
+                        src_addrs.extend(self._resolve_name_or_ip(token))
+                elif "destination-address-name" in l:
+                    raw_val = l.replace("destination-address-name", "").strip(';[] ')
+                    for token in raw_val.split():
+                        dst_addrs.extend(self._resolve_name_or_ip(token))
+                elif "source-address" in l:
                     src_addrs.extend(self._parse_address_field(l))
                 elif "destination-address" in l:
                     dst_addrs.extend(self._parse_address_field(l))
@@ -3424,10 +3516,7 @@ class Detail_Juniper_Parser:
                         if pref_val not in static_nat_prefixes:
                             static_nat_prefixes.append(pref_val)
 
-        # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
-
-        port_suffix = f":{', '.join(dst_ports)}" if dst_ports else ""
-                # --- ФОРМИРОВАНИЕ СУФФИКСОВ С УЧЕТОМ ПРОТОКОЛА ---
+        # --- ФОРМИРОВАНИЕ СУФФИКСОВ С УЧЕТОМ ПРОТОКОЛА ---
         proto_str = protocols[0] if protocols else ""
 
         if dst_ports and proto_str:
@@ -3438,7 +3527,8 @@ class Detail_Juniper_Parser:
             port_suffix = f":{proto_str}/any"
         else:
             port_suffix = ""
-# 1. Source NAT# 1. Source NAT
+
+        # 1. Source NAT
         src_orig = "\n".join(src_addrs) if src_addrs else "any"
 
         if is_interface_snat:
@@ -3447,10 +3537,9 @@ class Detail_Juniper_Parser:
             pool_lines = self._find_juniper_pool_content(source_nat_pool)
             src_trans = "\n".join(pool_lines)
         else:
-            src_trans = src_orig  # <--- Теперь вместо "-" подставляется оригинал
+            src_trans = src_orig
 
-# 2. Destination NAT / Static NAT
-            # 2. Destination NAT / Static NAT
+        # 2. Destination NAT / Static NAT — Original
         dst_base_list = dst_addrs if dst_addrs else ["any"]
 
         if dst_base_list != ["any"] and port_suffix:
@@ -3461,7 +3550,7 @@ class Detail_Juniper_Parser:
             port_info = f" (port: {', '.join(dst_ports)})" if dst_ports else ""
             dst_orig = "\n".join([f"{addr}{proto_info}{port_info}" for addr in dst_base_list])
 
-        # Определяем Translated Destination
+        # 3. Destination NAT / Static NAT — Translated
         if static_nat_prefixes:
             formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
             dst_trans = "\n".join(formatted_static)
@@ -3478,7 +3567,6 @@ class Detail_Juniper_Parser:
                     formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
             dst_trans = "\n".join(formatted_mapped)
         else:
-            # Если нет пула/статики, но правило про DNAT / SNAT — проецируем оригинальные адреса со всеми суффиксами
             dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
 
         if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
@@ -3498,7 +3586,6 @@ class Detail_Juniper_Parser:
                 "post_dnat": format_block(dst_trans)
             }
         }
-
 # class Detail_Juniper_Parser3:
 #     def __init__(self, config_text: str):
 #         self.config_text = config_text
