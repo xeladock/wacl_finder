@@ -3427,8 +3427,18 @@ class Detail_Juniper_Parser:
         # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
 
         port_suffix = f":{', '.join(dst_ports)}" if dst_ports else ""
+                # --- ФОРМИРОВАНИЕ СУФФИКСОВ С УЧЕТОМ ПРОТОКОЛА ---
+        proto_str = protocols[0] if protocols else ""
 
-        # 1. Source NAT# 1. Source NAT
+        if dst_ports and proto_str:
+            port_suffix = f":{proto_str}/{', '.join(dst_ports)}"
+        elif dst_ports:
+            port_suffix = f":{', '.join(dst_ports)}"
+        elif proto_str:
+            port_suffix = f":{proto_str}/any"
+        else:
+            port_suffix = ""
+# 1. Source NAT# 1. Source NAT
         src_orig = "\n".join(src_addrs) if src_addrs else "any"
 
         if is_interface_snat:
@@ -3440,14 +3450,16 @@ class Detail_Juniper_Parser:
             src_trans = src_orig  # <--- Теперь вместо "-" подставляется оригинал
 
 # 2. Destination NAT / Static NAT
-        dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
+            # 2. Destination NAT / Static NAT
+        dst_base_list = dst_addrs if dst_addrs else ["any"]
 
-        if dst_base != "any" and port_suffix:
-            dst_orig = f"{dst_base}{port_suffix}"
+        if dst_base_list != ["any"] and port_suffix:
+            formatted_orig = [f"{addr}{port_suffix}" for addr in dst_base_list]
+            dst_orig = "\n".join(formatted_orig)
         else:
             proto_info = f" (proto: {', '.join(protocols)})" if protocols else ""
             port_info = f" (port: {', '.join(dst_ports)})" if dst_ports else ""
-            dst_orig = f"{dst_base}{proto_info}{port_info}"
+            dst_orig = "\n".join([f"{addr}{proto_info}{port_info}" for addr in dst_base_list])
 
         # Определяем Translated Destination
         if static_nat_prefixes:
@@ -3459,11 +3471,14 @@ class Detail_Juniper_Parser:
             for item in mapped_items:
                 if " port " in item:
                     ip_part, p_part = item.split(" port ")
-                    formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
+                    p_clean = p_part.strip()
+                    item_with_proto = f"{ip_part.strip()}:{proto_str}/{p_clean}" if proto_str else f"{ip_part.strip()}:{p_clean}"
+                    formatted_mapped.append(item_with_proto)
                 else:
                     formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
             dst_trans = "\n".join(formatted_mapped)
         else:
+            # Если нет пула/статики, но правило про DNAT / SNAT — проецируем оригинальные адреса со всеми суффиксами
             dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
 
         if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
@@ -3484,921 +3499,921 @@ class Detail_Juniper_Parser:
             }
         }
 
-class Detail_Juniper_Parser3:
-    def __init__(self, config_text: str):
-        self.config_text = config_text
-        self.lines = config_text.splitlines()
-        self.addr_map, self.set_map = self._parse_address_books_and_sets()
-
-    def _parse_address_books_and_sets(self):
-        """Парсит global/security address-book и address-set для подстановки реальных IP"""
-        addr_map = {}
-        set_map = {}
-
-        i = 0
-        n = len(self.lines)
-        while i < n:
-            line = self.lines[i].strip()
-            if line.startswith("address ") and not line.startswith("address-set"):
-                parts = line.split()
-                if len(parts) >= 3:
-                    addr_map[parts[1].strip('"\'')] = parts[2].rstrip(";")
-                elif len(parts) == 2 and i + 1 < n:
-                    addr_name = parts[1].strip('"\'')
-                    j = i + 1
-                    while j < n and "}" not in self.lines[j]:
-                        sub = self.lines[j].strip().rstrip(";")
-                        if "/" in sub or "." in sub:
-                            addr_map[addr_name] = sub
-                            break
-                        j += 1
-
-            elif line.startswith("address-set ") and line.endswith("{"):
-                set_name = line.split()[1].strip('"\'')
-                set_members = []
-                j = i + 1
-                brace_count = 1
-                while j < n and brace_count > 0:
-                    sub = self.lines[j].strip()
-                    if "{" in sub:
-                        brace_count += sub.count("{")
-                    if "}" in sub:
-                        brace_count -= sub.count("}")
-                        if brace_count <= 0:
-                            break
-                    if sub.startswith("address "):
-                        set_members.append(sub.replace("address", "").rstrip(";").strip('"\' '))
-                    j += 1
-                set_map[set_name] = set_members
-                i = j
-            i += 1
-
-        def resolve_set(s_name, visited=None):
-            if visited is None:
-                visited = set()
-            if s_name in visited:
-                return []
-            visited.add(s_name)
-            resolved_ips = []
-            for m in set_map.get(s_name, []):
-                if m in addr_map:
-                    resolved_ips.append(addr_map[m])
-                elif m in set_map:
-                    resolved_ips.extend(resolve_set(m, visited))
-                else:
-                    resolved_ips.append(m)
-            return resolved_ips
-
-        return addr_map, {s_name: resolve_set(s_name) for s_name in set_map}
-
-    def _resolve_name_or_ip(self, raw_token: str) -> list:
-        clean = raw_token.strip('; "')
-        if clean in self.addr_map:
-            return [self.addr_map[clean]]
-        elif clean in self.set_map:
-            return self.set_map[clean]
-        else:
-            return [clean]
-
-    def _parse_address_field(self, line_str: str) -> list:
-        res = []
-        clean_line = line_str
-        for prefix in ["source-address-name", "destination-address-name", "source-address", "destination-address"]:
-            if prefix in clean_line:
-                clean_line = clean_line.replace(prefix, "")
-        clean_line = clean_line.strip()
-
-        if "[" in clean_line and "]" in clean_line:
-            match = re.search(r'\[(.*?)\]', clean_line)
-            if match:
-                for item in match.group(1).split():
-                    res.extend(self._resolve_name_or_ip(item))
-        else:
-            val = clean_line.strip('; ')
-            if val:
-                res.extend(self._resolve_name_or_ip(val))
-        return res
-
-    def _find_juniper_pool_content(self, pool_name: str) -> list:
-        """Надежно извлекает IP-адреса и параметры из пулов Juniper (оригинальная проверенная логика)"""
-        clean_name = pool_name.strip('"\'')
-        i = 0
-        n = len(self.lines)
-        results = []
-
-        while i < n:
-            line = self.lines[i].strip()
-            if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
-                j = i + 1
-                brace_count = 1
-                while j < n:
-                    sub = self.lines[j].strip()
-                    if "{" in sub:
-                        brace_count += sub.count("{")
-                    if "}" in sub:
-                        brace_count -= sub.count("}")
-                        if brace_count <= 0:
-                            break
-
-                    if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
-                        j += 1
-                        continue
-
-                    if sub.endswith(";"):
-                        clean_sub = sub.rstrip(";")
-                        if clean_sub.startswith("address "):
-                            clean_sub = clean_sub.replace("address", "").strip()
-                        results.append(clean_sub)
-                    j += 1
-                break
-            i += 1
-
-        return results if results else [f"pool: {clean_name}"]
-
-    def get_details(self, line_num: int):
-        if not (1 <= line_num <= len(self.lines)):
-            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
-
-        rule_start_idx = -1
-        for idx in range(line_num - 1, -1, -1):
-            if self.lines[idx].strip().startswith("rule "):
-                rule_start_idx = idx
-                break
-
-        if rule_start_idx == -1:
-            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
-
-        rule_lines = []
-        brace_count = 0
-        started = False
-        for idx in range(rule_start_idx, len(self.lines)):
-            l = self.lines[idx]
-            rule_lines.append(l.strip())
-            if "{" in l:
-                brace_count += l.count("{")
-                started = True
-            if "}" in l:
-                brace_count -= l.count("}")
-                if started and brace_count <= 0:
-                    break
-
-
-        src_addrs = []
-        dst_addrs = []
-        protocols = []
-        dst_ports = []
-
-        source_nat_pool = ""
-        dest_nat_pool = ""
-        static_nat_prefixes = []
-        is_interface_snat = False
-
-        is_match_block = False
-        is_then_block = False
-        is_snat_block = False
-        is_dnat_block = False
-        is_static_nat_block = False
-        is_prefix_subblock = False
-        is_pool_subblock = False
-        is_port_subblock = False
-
-        # --- ОБХОД СТРОК ПРАВИЛА ---
-        for l in rule_lines:
-            l_str = l.strip()
-
-            if "match {" in l_str:
-                is_match_block = True
-                continue
-            elif "then {" in l_str:
-                is_match_block = False
-                is_then_block = True
-                continue
-            elif "source-nat {" in l_str:
-                is_snat_block = True
-                continue
-            elif "destination-nat {" in l_str:
-                is_dnat_block = True
-                continue
-            elif "static-nat {" in l_str:
-                is_static_nat_block = True
-                continue
-            elif "prefix {" in l_str:
-                is_prefix_subblock = True
-                continue
-            elif "pool {" in l_str:
-                is_pool_subblock = True
-                continue
-            elif "destination-port {" in l_str:
-                is_port_subblock = True
-                continue
-            elif l_str == "}":
-                if is_prefix_subblock:
-                    is_prefix_subblock = False
-                elif is_pool_subblock:
-                    is_pool_subblock = False
-                elif is_port_subblock:
-                    is_port_subblock = False
-                elif is_snat_block or is_dnat_block or is_static_nat_block:
-                    is_snat_block = False
-                    is_dnat_block = False
-                    is_static_nat_block = False
-                elif is_match_block or is_then_block:
-                    is_match_block = False
-                    is_then_block = False
-                continue
-
-            # Разбор match
-            if is_match_block:
-                if "source-address" in l_str:
-                    src_addrs.extend(self._parse_address_field(l_str))
-                elif "destination-address" in l_str:
-                    dst_addrs.extend(self._parse_address_field(l_str))
-                elif "protocol" in l_str:
-                    if "[" in l_str and "]" in l_str:
-                        match_p = re.search(r'\[(.*?)\]', l_str)
-                        if match_p:
-                            for p in match_p.group(1).split():
-                                p_clean = p.strip(';').lower()
-                                if p_clean not in protocols:
-                                    protocols.append(p_clean)
-                    else:
-                        proto_val = l_str.replace("protocol", "").strip('; ').lower()
-                        if proto_val and proto_val not in protocols:
-                            protocols.append(proto_val)
-                elif is_port_subblock and l_str.endswith(";"):
-                    p = l_str.rstrip(';')
-                    if p.isdigit() and p not in dst_ports:
-                        dst_ports.append(p)
-
-            # Разбор then (NAT)
-            if is_then_block:
-                if "interface;" in l_str:
-                    is_interface_snat = True
-
-                if is_pool_subblock and l_str.endswith(";"):
-                    p_name = l_str.rstrip(';')
-                    if is_snat_block:
-                        source_nat_pool = p_name
-                    elif is_dnat_block:
-                        dest_nat_pool = p_name
-
-                if is_prefix_subblock and l_str.endswith(";"):
-                    pref_val = l_str.rstrip(";")
-                    resolved_pref = self._resolve_name_or_ip(pref_val)
-                    for rp in resolved_pref:
-                        if rp not in static_nat_prefixes:
-                            static_nat_prefixes.append(rp)
-
-        # --- ФОРМИРОВАНИЕ СУФФИКСОВ ---
-        if dst_ports and protocols:
-            port_suffix = f":{protocols[0]}/{', '.join(dst_ports)}"
-        elif dst_ports:
-            port_suffix = f":{', '.join(dst_ports)}"
-        elif protocols:
-            proto_parts = [f"{p.strip()}/any" for p in protocols if p.strip()]
-            port_suffix = f": {', '.join(proto_parts)}"
-        else:
-            port_suffix = ""
-
-        # 1. Source NAT
-        src_orig = "\n".join(src_addrs) if src_addrs else "any"
-        if is_interface_snat:
-            src_trans = "Interface IP (PAT)"
-        elif source_nat_pool:
-            pool_lines = self._find_juniper_pool_content(source_nat_pool)
-            src_trans = "\n".join(pool_lines)
-        else:
-            src_trans = src_orig
-
-        # 2. Destination NAT / Static NAT
-        dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
-
-        # Original Destination (всегда с портом матча, если он есть)
-        if dst_base != "any" and port_suffix:
-            dst_orig = f"{dst_base}{port_suffix}"
-        else:
-            dst_orig = dst_base
-
-        # Translated Destination (всегда берем пул, даже если IP совпадает с Original)
-        if static_nat_prefixes:
-            formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
-            dst_trans = "\n".join(formatted_static)
-        elif dest_nat_pool:
-            mapped_items = self._find_juniper_pool_content(dest_nat_pool)
-            formatted_mapped = []
-            for item in mapped_items:
-                if " port " in item:
-                    ip_part, p_part = item.split(" port ")
-                    formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
-                else:
-                    # Если в пуле указан только IP без порта, добавляем порт из матча
-                    formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
-            dst_trans = "\n".join(formatted_mapped)
-        else:
-            dst_trans = dst_orig
-
-        # Translated Destination
-        if static_nat_prefixes:
-            formatted_static = [f"{p}{port_suffix}" for p in static_nat_prefixes]
-            dst_trans = "\n".join(formatted_static)
-        elif dest_nat_pool:
-            mapped_items = self._find_juniper_pool_content(dest_nat_pool)
-            formatted_mapped = []
-            for item in mapped_items:
-                if " port " in item:
-                    ip_part, p_part = item.split(" port ")
-                    formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
-                else:
-                    formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
-            dst_trans = "\n".join(formatted_mapped)
-        else:
-            dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
-
-        if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
-            dst_trans = dst_orig
-
-        def format_block(val):
-            if not val:
-                return "—"
-            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
-            return "\n".join(clean_lines) if clean_lines else "—"
-
-        return {
-            "forms": {
-                "pre_snat": format_block(src_orig),
-                "post_snat": format_block(src_trans),
-                "pre_dnat": format_block(dst_orig),   # Original Destination
-                "post_dnat": format_block(dst_trans)  # Translated Destination
-            }
-        }
-
-
-class Detail_Juniper_Parser2:
-    def __init__(self, config_text: str):
-        self.config_text = config_text
-        self.lines = config_text.splitlines()
-
-    def _find_juniper_pool_content(self, pool_name: str) -> list:
-        """Надежно извлекает IP-адреса и параметры из пулов Juniper любого уровня вложенности"""
-        clean_name = pool_name.strip('"\'')
-        i = 0
-        n = len(self.lines)
-        results = []
-
-        while i < n:
-            line = self.lines[i].strip()
-            if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
-                j = i + 1
-                brace_count = 1
-                while j < n:
-                    sub = self.lines[j].strip()
-                    if "{" in sub:
-                        brace_count += sub.count("{")
-                    if "}" in sub:
-                        brace_count -= sub.count("}")
-                        if brace_count <= 0:
-                            break
-
-                    if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
-                        j += 1
-                        continue
-
-                    if sub.endswith(";"):
-                        clean_sub = sub.rstrip(";")
-                        if "/" in clean_sub or "." in clean_sub:
-                            if clean_sub.startswith("address "):
-                                clean_sub = clean_sub.replace("address", "").strip()
-                            results.append(clean_sub)
-                        else:
-                            results.append(clean_sub)
-
-                    j += 1
-                break
-            i += 1
-
-        return results if results else [f"pool: {clean_name}"]
-
-    def _parse_address_field(self, line_str: str) -> list:
-        res = []
-        if "[" in line_str and "]" in line_str:
-            match = re.search(r'\[(.*?)\]', line_str)
-            if match:
-                items = match.group(1).split()
-                for item in items:
-                    res.append(item.strip(';'))
-        else:
-            val = line_str.replace("source-address", "").replace("destination-address", "").strip('; ')
-            if val:
-                res.append(val)
-        return res
-
-    def get_details(self, line_num: int):
-        if not (1 <= line_num <= len(self.lines)):
-            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
-
-        rule_start_idx = -1
-        for idx in range(line_num - 1, -1, -1):
-            if self.lines[idx].strip().startswith("rule "):
-                rule_start_idx = idx
-                break
-
-        if rule_start_idx == -1:
-            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
-
-        rule_lines = []
-        brace_count = 0
-        started = False
-        for idx in range(rule_start_idx, len(self.lines)):
-            l = self.lines[idx]
-            rule_lines.append(l.strip())
-            if "{" in l:
-                brace_count += l.count("{")
-                started = True
-            if "}" in l:
-                brace_count -= l.count("}")
-                if started and brace_count <= 0:
-                    break
-
-        src_addrs = []
-        dst_addrs = []
-        protocols = []
-        dst_ports = []
-
-        source_nat_pool = ""
-        dest_nat_pool = ""
-        static_nat_prefixes = []
-        is_interface_snat = False
-
-        is_match_block = False
-        is_then_block = False
-        is_snat_block = False
-        is_dnat_block = False
-        is_static_nat_block = False
-        is_prefix_subblock = False
-        is_pool_subblock = False
-        is_port_subblock = False
-
-        # --- ОБХОД СТРОК ПРАВИЛА ---
-        for l in rule_lines:
-            if "match {" in l:
-                is_match_block = True
-                continue
-            elif "then {" in l:
-                is_match_block = False
-                is_then_block = True
-                continue
-            elif "source-nat {" in l:
-                is_snat_block = True
-                continue
-            elif "destination-nat {" in l:
-                is_dnat_block = True
-                continue
-            elif "static-nat {" in l:
-                is_static_nat_block = True
-                continue
-            elif "prefix {" in l:
-                is_prefix_subblock = True
-                continue
-            elif "pool {" in l:
-                is_pool_subblock = True
-                continue
-            elif "destination-port {" in l:
-                is_port_subblock = True
-                continue
-            elif l == "}":
-                if is_prefix_subblock:
-                    is_prefix_subblock = False
-                elif is_pool_subblock:
-                    is_pool_subblock = False
-                elif is_port_subblock:
-                    is_port_subblock = False
-                elif is_snat_block or is_dnat_block or is_static_nat_block:
-                    is_snat_block = False
-                    is_dnat_block = False
-                    is_static_nat_block = False
-                elif is_match_block or is_then_block:
-                    is_match_block = False
-                    is_then_block = False
-                continue
-
-            # Разбор секции match
-            if is_match_block:
-                if "source-address" in l:
-                    src_addrs.extend(self._parse_address_field(l))
-                elif "destination-address" in l:
-                    dst_addrs.extend(self._parse_address_field(l))
-                elif "protocol" in l:
-                    proto_val = l.replace("protocol", "").strip('; ')
-                    if proto_val not in protocols:
-                        protocols.append(proto_val)
-                elif is_port_subblock and l.endswith(";"):
-                    p = l.rstrip(';')
-                    if p not in dst_ports:
-                        dst_ports.append(p)
-                elif not is_port_subblock and "port" in l:
-                    parts = l.split()
-                    for p in parts:
-                        clean_p = p.rstrip(';')
-                        if clean_p.isdigit() and clean_p not in dst_ports:
-                            dst_ports.append(clean_p)
-
-            # Разбор секции then (NAT)
-            if is_then_block:
-                if "interface;" in l:
-                    is_interface_snat = True
-
-                if is_pool_subblock and l.endswith(";"):
-                    p_name = l.rstrip(';')
-                    if is_snat_block:
-                        source_nat_pool = p_name
-                    elif is_dnat_block:
-                        dest_nat_pool = p_name
-
-                if is_prefix_subblock and l.endswith(";"):
-                    pref_val = l.rstrip(";")
-                    if pref_val not in static_nat_prefixes:
-                        static_nat_prefixes.append(pref_val)
-
-        # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
-
-        # Формат суффикса портов через двоеточие
-        port_suffix = f":{', '.join(dst_ports)}" if dst_ports else ""
-
-        # 1. Source NAT
-        src_orig = "\n".join(src_addrs) if src_addrs else "any"
-
-        if is_interface_snat:
-            src_trans = "Interface IP (PAT)"
-        elif source_nat_pool:
-            pool_lines = self._find_juniper_pool_content(source_nat_pool)
-            src_trans = "\n".join(pool_lines)
-        else:
-            src_trans = "—"
-
-        # 2. Destination NAT / Static NAT
-        dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
-
-        if dst_base != "any" and port_suffix:
-            dst_orig = f"{dst_base}{port_suffix}"
-        else:
-            proto_info = f" (proto: {', '.join(protocols)})" if protocols else ""
-            port_info = f" (port: {', '.join(dst_ports)})" if dst_ports else ""
-            dst_orig = f"{dst_base}{proto_info}{port_info}"
-
-        # Определяем Translated Destination
-        if static_nat_prefixes:
-            # Static NAT prefix мапит в указанный внутренний префикс
-            formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
-            dst_trans = "\n".join(formatted_static)
-        elif dest_nat_pool:
-            mapped_items = self._find_juniper_pool_content(dest_nat_pool)
-            formatted_mapped = []
-            for item in mapped_items:
-                if " port " in item:
-                    ip_part, p_part = item.split(" port ")
-                    formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
-                else:
-                    formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
-            dst_trans = "\n".join(formatted_mapped)
-        else:
-            dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
-
-        if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
-            dst_trans = dst_orig
-
-        def format_block(val):
-            if not val:
-                return "—"
-            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
-            return "\n".join(clean_lines) if clean_lines else "—"
-
-        return {
-            "forms": {
-                "pre_snat": format_block(src_orig),
-                "post_snat": format_block(src_trans),
-                "pre_dnat": format_block(dst_trans),
-                "post_dnat": format_block(dst_orig)
-            }
-        }
-
-
-class Detail_Juniper_Parser4:
-    def __init__(self, config_text: str):
-        self.config_text = config_text
-        self.lines = config_text.splitlines()
-        # Парсим глобальные/локальные address-book и address-set при инициализации
-        self.addr_map, self.set_map = self._parse_address_books_and_sets()
-
-    def _parse_address_books_and_sets(self):
-        """Парсит global/security address-book и address-set для подстановки реальных IP"""
-        addr_map = {}
-        set_map = {}
-
-        i = 0
-        n = len(self.lines)
-        while i < n:
-            line = self.lines[i].strip()
-            if line.startswith("address ") and not line.startswith("address-set"):
-                parts = line.split()
-                if len(parts) >= 3:
-                    addr_map[parts[1].strip('"\'')] = parts[2].rstrip(";")
-                elif len(parts) == 2 and i + 1 < n:
-                    addr_name = parts[1].strip('"\'')
-                    j = i + 1
-                    while j < n and "}" not in self.lines[j]:
-                        sub = self.lines[j].strip().rstrip(";")
-                        if "/" in sub or "." in sub:
-                            addr_map[addr_name] = sub
-                            break
-                        j += 1
-
-            elif line.startswith("address-set ") and line.endswith("{"):
-                set_name = line.split()[1].strip('"\'')
-                set_members = []
-                j = i + 1
-                brace_count = 1
-                while j < n and brace_count > 0:
-                    sub = self.lines[j].strip()
-                    if "{" in sub:
-                        brace_count += sub.count("{")
-                    if "}" in sub:
-                        brace_count -= sub.count("}")
-                        if brace_count <= 0:
-                            break
-                    if sub.startswith("address "):
-                        set_members.append(sub.replace("address", "").rstrip(";").strip('"\' '))
-                    j += 1
-                set_map[set_name] = set_members
-                i = j
-            i += 1
-
-        def resolve_set(s_name, visited=None):
-            if visited is None:
-                visited = set()
-            if s_name in visited:
-                return []
-            visited.add(s_name)
-            resolved_ips = []
-            for m in set_map.get(s_name, []):
-                if m in addr_map:
-                    resolved_ips.append(addr_map[m])
-                elif m in set_map:
-                    resolved_ips.extend(resolve_set(m, visited))
-                else:
-                    resolved_ips.append(m)
-            return resolved_ips
-
-        return addr_map, {s_name: resolve_set(s_name) for s_name in set_map}
-
-    def _resolve_name_or_ip(self, raw_token: str) -> list:
-        clean = raw_token.strip('; "')
-        if clean in self.addr_map:
-            return [self.addr_map[clean]]
-        elif clean in self.set_map:
-            return self.set_map[clean]
-        else:
-            return [clean]
-
-    def _find_juniper_pool_content(self, pool_name: str) -> list:
-        """Надежно извлекает IP-адреса и параметры из пулов Juniper любого уровня вложенности"""
-        clean_name = pool_name.strip('"\'')
-        i = 0
-        n = len(self.lines)
-        results = []
-
-        while i < n:
-            line = self.lines[i].strip()
-            if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
-                j = i + 1
-                brace_count = 1
-                while j < n:
-                    sub = self.lines[j].strip()
-                    if "{" in sub:
-                        brace_count += sub.count("{")
-                    if "}" in sub:
-                        brace_count -= sub.count("}")
-                        if brace_count <= 0:
-                            break
-
-                    if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
-                        j += 1
-                        continue
-
-                    if sub.endswith(";"):
-                        clean_sub = sub.rstrip(";")
-                        if clean_sub.startswith("address "):
-                            clean_sub = clean_sub.replace("address", "").strip()
-
-                        # Сохраняем строку в любом виде (будь то IP с портом или без)
-                        results.append(clean_sub)
-
-                    j += 1
-                break
-            i += 1
-
-        return results if results else [f"pool: {clean_name}"]
-
-    def _parse_address_field(self, line_str: str) -> list:
-        res = []
-        clean_line = line_str.replace("source-address", "").replace("destination-address", "").strip()
-
-        if "[" in clean_line and "]" in clean_line:
-            match = re.search(r'\[(.*?)\]', clean_line)
-            if match:
-                items = match.group(1).split()
-                for item in items:
-                    res.extend(self._resolve_name_or_ip(item))
-        else:
-            val = clean_line.strip('; ')
-            if val:
-                res.extend(self._resolve_name_or_ip(val))
-        return res
-
-    def get_details(self, line_num: int):
-        if not (1 <= line_num <= len(self.lines)):
-            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
-
-        rule_start_idx = -1
-        for idx in range(line_num - 1, -1, -1):
-            if self.lines[idx].strip().startswith("rule "):
-                rule_start_idx = idx
-                break
-
-        if rule_start_idx == -1:
-            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
-
-        rule_lines = []
-        brace_count = 0
-        started = False
-        for idx in range(rule_start_idx, len(self.lines)):
-            l = self.lines[idx]
-            rule_lines.append(l.strip())
-            if "{" in l:
-                brace_count += l.count("{")
-                started = True
-            if "}" in l:
-                brace_count -= l.count("}")
-                if started and brace_count <= 0:
-                    break
-
-        src_addrs = []
-        dst_addrs = []
-        protocols = []
-        dst_ports = []
-
-        source_nat_pool = ""
-        dest_nat_pool = ""
-        static_nat_prefixes = []
-        is_interface_snat = False
-
-        is_match_block = False
-        is_then_block = False
-        is_snat_block = False
-        is_dnat_block = False
-        is_static_nat_block = False
-        is_prefix_subblock = False
-        is_pool_subblock = False
-        is_port_subblock = False
-
-        # --- ОБХОД СТРОК ПРАВИЛА ---
-        for l in rule_lines:
-            if "match {" in l:
-                is_match_block = True
-                continue
-            elif "then {" in l:
-                is_match_block = False
-                is_then_block = True
-                continue
-            elif "source-nat {" in l:
-                is_snat_block = True
-                continue
-            elif "destination-nat {" in l:
-                is_dnat_block = True
-                continue
-            elif "static-nat {" in l:
-                is_static_nat_block = True
-                continue
-            elif "prefix {" in l:
-                is_prefix_subblock = True
-                continue
-            elif "pool {" in l:
-                is_pool_subblock = True
-                continue
-            elif "destination-port {" in l:
-                is_port_subblock = True
-                continue
-            elif l == "}":
-                if is_prefix_subblock:
-                    is_prefix_subblock = False
-                elif is_pool_subblock:
-                    is_pool_subblock = False
-                elif is_port_subblock:
-                    is_port_subblock = False
-                elif is_snat_block or is_dnat_block or is_static_nat_block:
-                    is_snat_block = False
-                    is_dnat_block = False
-                    is_static_nat_block = False
-                elif is_match_block or is_then_block:
-                    is_match_block = False
-                    is_then_block = False
-                continue
-
-            # Разбор секции match
-            if is_match_block:
-                if "source-address" in l:
-                    src_addrs.extend(self._parse_address_field(l))
-                elif "destination-address" in l:
-                    dst_addrs.extend(self._parse_address_field(l))
-                elif "protocol" in l:
-                    proto_val = l.replace("protocol", "").strip('; ')
-                    if proto_val not in protocols:
-                        protocols.append(proto_val)
-                elif is_port_subblock and l.endswith(";"):
-                    p = l.rstrip(';')
-                    if p not in dst_ports:
-                        dst_ports.append(p)
-                elif not is_port_subblock and "port" in l:
-                    parts = l.split()
-                    for p in parts:
-                        clean_p = p.rstrip(';')
-                        if clean_p.isdigit() and clean_p not in dst_ports:
-                            dst_ports.append(clean_p)
-
-            # Разбор секции then (NAT)
-            if is_then_block:
-                if "interface;" in l:
-                    is_interface_snat = True
-
-                if is_pool_subblock and l.endswith(";"):
-                    p_name = l.rstrip(';')
-                    if is_snat_block:
-                        source_nat_pool = p_name
-                    elif is_dnat_block:
-                        dest_nat_pool = p_name
-
-                if is_prefix_subblock and l.endswith(";"):
-                    pref_val = l.rstrip(";")
-                    resolved_pref = self._resolve_name_or_ip(pref_val)
-                    for rp in resolved_pref:
-                        if rp not in static_nat_prefixes:
-                            static_nat_prefixes.append(rp)
-
-        # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
-
-        port_suffix = f":{', '.join(dst_ports)}" if dst_ports else ""
-
-        # 1. Source NAT (если нет SNAT, дублируем исходный адрес, чтобы не было "-")
-        src_orig = "\n".join(src_addrs) if src_addrs else "any"
-
-        if is_interface_snat:
-            src_trans = "Interface IP (PAT)"
-        elif source_nat_pool:
-            pool_lines = self._find_juniper_pool_content(source_nat_pool)
-            src_trans = "\n".join(pool_lines)
-        else:
-            src_trans = src_orig  # Теперь здесь не "-", а дубль src_orig
-
-        # 2. Destination NAT / Static NAT
-        dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
-
-        if dst_base != "any" and port_suffix:
-            dst_orig = f"{dst_base}{port_suffix}"
-        else:
-            proto_info = f" (proto: {', '.join(protocols)})" if protocols else ""
-            port_info = f" (port: {', '.join(dst_ports)})" if dst_ports else ""
-            dst_orig = f"{dst_base}{proto_info}{port_info}"
-
-        # Определяем Translated Destination
-        # Определяем Translated Destination
-        if static_nat_prefixes:
-            formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
-            dst_trans = "\n".join(formatted_static)
-        elif dest_nat_pool:
-            mapped_items = self._find_juniper_pool_content(dest_nat_pool)
-            formatted_mapped = []
-            for item in mapped_items:
-                if " port " in item:
-                    ip_part, p_part = item.split(" port ")
-                    formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
-                else:
-                    formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
-            dst_trans = "\n".join(formatted_mapped)
-        else:
-            dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
-        if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
-            dst_trans = dst_orig
-
-        def format_block(val):
-            if not val:
-                return "—"
-            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
-            return "\n".join(clean_lines) if clean_lines else "—"
-
-        return {
-            "forms": {
-                "pre_snat": format_block(src_orig),
-                "post_snat": format_block(src_trans),
-                "pre_dnat": format_block(dst_orig),
-                "post_dnat": format_block(dst_trans)
-            }
-        }
+# class Detail_Juniper_Parser3:
+#     def __init__(self, config_text: str):
+#         self.config_text = config_text
+#         self.lines = config_text.splitlines()
+#         self.addr_map, self.set_map = self._parse_address_books_and_sets()
+#
+#     def _parse_address_books_and_sets(self):
+#         """Парсит global/security address-book и address-set для подстановки реальных IP"""
+#         addr_map = {}
+#         set_map = {}
+#
+#         i = 0
+#         n = len(self.lines)
+#         while i < n:
+#             line = self.lines[i].strip()
+#             if line.startswith("address ") and not line.startswith("address-set"):
+#                 parts = line.split()
+#                 if len(parts) >= 3:
+#                     addr_map[parts[1].strip('"\'')] = parts[2].rstrip(";")
+#                 elif len(parts) == 2 and i + 1 < n:
+#                     addr_name = parts[1].strip('"\'')
+#                     j = i + 1
+#                     while j < n and "}" not in self.lines[j]:
+#                         sub = self.lines[j].strip().rstrip(";")
+#                         if "/" in sub or "." in sub:
+#                             addr_map[addr_name] = sub
+#                             break
+#                         j += 1
+#
+#             elif line.startswith("address-set ") and line.endswith("{"):
+#                 set_name = line.split()[1].strip('"\'')
+#                 set_members = []
+#                 j = i + 1
+#                 brace_count = 1
+#                 while j < n and brace_count > 0:
+#                     sub = self.lines[j].strip()
+#                     if "{" in sub:
+#                         brace_count += sub.count("{")
+#                     if "}" in sub:
+#                         brace_count -= sub.count("}")
+#                         if brace_count <= 0:
+#                             break
+#                     if sub.startswith("address "):
+#                         set_members.append(sub.replace("address", "").rstrip(";").strip('"\' '))
+#                     j += 1
+#                 set_map[set_name] = set_members
+#                 i = j
+#             i += 1
+#
+#         def resolve_set(s_name, visited=None):
+#             if visited is None:
+#                 visited = set()
+#             if s_name in visited:
+#                 return []
+#             visited.add(s_name)
+#             resolved_ips = []
+#             for m in set_map.get(s_name, []):
+#                 if m in addr_map:
+#                     resolved_ips.append(addr_map[m])
+#                 elif m in set_map:
+#                     resolved_ips.extend(resolve_set(m, visited))
+#                 else:
+#                     resolved_ips.append(m)
+#             return resolved_ips
+#
+#         return addr_map, {s_name: resolve_set(s_name) for s_name in set_map}
+#
+#     def _resolve_name_or_ip(self, raw_token: str) -> list:
+#         clean = raw_token.strip('; "')
+#         if clean in self.addr_map:
+#             return [self.addr_map[clean]]
+#         elif clean in self.set_map:
+#             return self.set_map[clean]
+#         else:
+#             return [clean]
+#
+#     def _parse_address_field(self, line_str: str) -> list:
+#         res = []
+#         clean_line = line_str
+#         for prefix in ["source-address-name", "destination-address-name", "source-address", "destination-address"]:
+#             if prefix in clean_line:
+#                 clean_line = clean_line.replace(prefix, "")
+#         clean_line = clean_line.strip()
+#
+#         if "[" in clean_line and "]" in clean_line:
+#             match = re.search(r'\[(.*?)\]', clean_line)
+#             if match:
+#                 for item in match.group(1).split():
+#                     res.extend(self._resolve_name_or_ip(item))
+#         else:
+#             val = clean_line.strip('; ')
+#             if val:
+#                 res.extend(self._resolve_name_or_ip(val))
+#         return res
+#
+#     def _find_juniper_pool_content(self, pool_name: str) -> list:
+#         """Надежно извлекает IP-адреса и параметры из пулов Juniper (оригинальная проверенная логика)"""
+#         clean_name = pool_name.strip('"\'')
+#         i = 0
+#         n = len(self.lines)
+#         results = []
+#
+#         while i < n:
+#             line = self.lines[i].strip()
+#             if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
+#                 j = i + 1
+#                 brace_count = 1
+#                 while j < n:
+#                     sub = self.lines[j].strip()
+#                     if "{" in sub:
+#                         brace_count += sub.count("{")
+#                     if "}" in sub:
+#                         brace_count -= sub.count("}")
+#                         if brace_count <= 0:
+#                             break
+#
+#                     if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
+#                         j += 1
+#                         continue
+#
+#                     if sub.endswith(";"):
+#                         clean_sub = sub.rstrip(";")
+#                         if clean_sub.startswith("address "):
+#                             clean_sub = clean_sub.replace("address", "").strip()
+#                         results.append(clean_sub)
+#                     j += 1
+#                 break
+#             i += 1
+#
+#         return results if results else [f"pool: {clean_name}"]
+#
+#     def get_details(self, line_num: int):
+#         if not (1 <= line_num <= len(self.lines)):
+#             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+#
+#         rule_start_idx = -1
+#         for idx in range(line_num - 1, -1, -1):
+#             if self.lines[idx].strip().startswith("rule "):
+#                 rule_start_idx = idx
+#                 break
+#
+#         if rule_start_idx == -1:
+#             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+#
+#         rule_lines = []
+#         brace_count = 0
+#         started = False
+#         for idx in range(rule_start_idx, len(self.lines)):
+#             l = self.lines[idx]
+#             rule_lines.append(l.strip())
+#             if "{" in l:
+#                 brace_count += l.count("{")
+#                 started = True
+#             if "}" in l:
+#                 brace_count -= l.count("}")
+#                 if started and brace_count <= 0:
+#                     break
+#
+#
+#         src_addrs = []
+#         dst_addrs = []
+#         protocols = []
+#         dst_ports = []
+#
+#         source_nat_pool = ""
+#         dest_nat_pool = ""
+#         static_nat_prefixes = []
+#         is_interface_snat = False
+#
+#         is_match_block = False
+#         is_then_block = False
+#         is_snat_block = False
+#         is_dnat_block = False
+#         is_static_nat_block = False
+#         is_prefix_subblock = False
+#         is_pool_subblock = False
+#         is_port_subblock = False
+#
+#         # --- ОБХОД СТРОК ПРАВИЛА ---
+#         for l in rule_lines:
+#             l_str = l.strip()
+#
+#             if "match {" in l_str:
+#                 is_match_block = True
+#                 continue
+#             elif "then {" in l_str:
+#                 is_match_block = False
+#                 is_then_block = True
+#                 continue
+#             elif "source-nat {" in l_str:
+#                 is_snat_block = True
+#                 continue
+#             elif "destination-nat {" in l_str:
+#                 is_dnat_block = True
+#                 continue
+#             elif "static-nat {" in l_str:
+#                 is_static_nat_block = True
+#                 continue
+#             elif "prefix {" in l_str:
+#                 is_prefix_subblock = True
+#                 continue
+#             elif "pool {" in l_str:
+#                 is_pool_subblock = True
+#                 continue
+#             elif "destination-port {" in l_str:
+#                 is_port_subblock = True
+#                 continue
+#             elif l_str == "}":
+#                 if is_prefix_subblock:
+#                     is_prefix_subblock = False
+#                 elif is_pool_subblock:
+#                     is_pool_subblock = False
+#                 elif is_port_subblock:
+#                     is_port_subblock = False
+#                 elif is_snat_block or is_dnat_block or is_static_nat_block:
+#                     is_snat_block = False
+#                     is_dnat_block = False
+#                     is_static_nat_block = False
+#                 elif is_match_block or is_then_block:
+#                     is_match_block = False
+#                     is_then_block = False
+#                 continue
+#
+#             # Разбор match
+#             if is_match_block:
+#                 if "source-address" in l_str:
+#                     src_addrs.extend(self._parse_address_field(l_str))
+#                 elif "destination-address" in l_str:
+#                     dst_addrs.extend(self._parse_address_field(l_str))
+#                 elif "protocol" in l_str:
+#                     if "[" in l_str and "]" in l_str:
+#                         match_p = re.search(r'\[(.*?)\]', l_str)
+#                         if match_p:
+#                             for p in match_p.group(1).split():
+#                                 p_clean = p.strip(';').lower()
+#                                 if p_clean not in protocols:
+#                                     protocols.append(p_clean)
+#                     else:
+#                         proto_val = l_str.replace("protocol", "").strip('; ').lower()
+#                         if proto_val and proto_val not in protocols:
+#                             protocols.append(proto_val)
+#                 elif is_port_subblock and l_str.endswith(";"):
+#                     p = l_str.rstrip(';')
+#                     if p.isdigit() and p not in dst_ports:
+#                         dst_ports.append(p)
+#
+#             # Разбор then (NAT)
+#             if is_then_block:
+#                 if "interface;" in l_str:
+#                     is_interface_snat = True
+#
+#                 if is_pool_subblock and l_str.endswith(";"):
+#                     p_name = l_str.rstrip(';')
+#                     if is_snat_block:
+#                         source_nat_pool = p_name
+#                     elif is_dnat_block:
+#                         dest_nat_pool = p_name
+#
+#                 if is_prefix_subblock and l_str.endswith(";"):
+#                     pref_val = l_str.rstrip(";")
+#                     resolved_pref = self._resolve_name_or_ip(pref_val)
+#                     for rp in resolved_pref:
+#                         if rp not in static_nat_prefixes:
+#                             static_nat_prefixes.append(rp)
+#
+#         # --- ФОРМИРОВАНИЕ СУФФИКСОВ ---
+#         if dst_ports and protocols:
+#             port_suffix = f":{protocols[0]}/{', '.join(dst_ports)}"
+#         elif dst_ports:
+#             port_suffix = f":{', '.join(dst_ports)}"
+#         elif protocols:
+#             proto_parts = [f"{p.strip()}/any" for p in protocols if p.strip()]
+#             port_suffix = f": {', '.join(proto_parts)}"
+#         else:
+#             port_suffix = ""
+#
+#         # 1. Source NAT
+#         src_orig = "\n".join(src_addrs) if src_addrs else "any"
+#         if is_interface_snat:
+#             src_trans = "Interface IP (PAT)"
+#         elif source_nat_pool:
+#             pool_lines = self._find_juniper_pool_content(source_nat_pool)
+#             src_trans = "\n".join(pool_lines)
+#         else:
+#             src_trans = src_orig
+#
+#         # 2. Destination NAT / Static NAT
+#         dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
+#
+#         # Original Destination (всегда с портом матча, если он есть)
+#         if dst_base != "any" and port_suffix:
+#             dst_orig = f"{dst_base}{port_suffix}"
+#         else:
+#             dst_orig = dst_base
+#
+#         # Translated Destination (всегда берем пул, даже если IP совпадает с Original)
+#         if static_nat_prefixes:
+#             formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
+#             dst_trans = "\n".join(formatted_static)
+#         elif dest_nat_pool:
+#             mapped_items = self._find_juniper_pool_content(dest_nat_pool)
+#             formatted_mapped = []
+#             for item in mapped_items:
+#                 if " port " in item:
+#                     ip_part, p_part = item.split(" port ")
+#                     formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
+#                 else:
+#                     # Если в пуле указан только IP без порта, добавляем порт из матча
+#                     formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
+#             dst_trans = "\n".join(formatted_mapped)
+#         else:
+#             dst_trans = dst_orig
+#
+#         # Translated Destination
+#         if static_nat_prefixes:
+#             formatted_static = [f"{p}{port_suffix}" for p in static_nat_prefixes]
+#             dst_trans = "\n".join(formatted_static)
+#         elif dest_nat_pool:
+#             mapped_items = self._find_juniper_pool_content(dest_nat_pool)
+#             formatted_mapped = []
+#             for item in mapped_items:
+#                 if " port " in item:
+#                     ip_part, p_part = item.split(" port ")
+#                     formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
+#                 else:
+#                     formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
+#             dst_trans = "\n".join(formatted_mapped)
+#         else:
+#             dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
+#
+#         if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
+#             dst_trans = dst_orig
+#
+#         def format_block(val):
+#             if not val:
+#                 return "—"
+#             clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+#             return "\n".join(clean_lines) if clean_lines else "—"
+#
+#         return {
+#             "forms": {
+#                 "pre_snat": format_block(src_orig),
+#                 "post_snat": format_block(src_trans),
+#                 "pre_dnat": format_block(dst_orig),   # Original Destination
+#                 "post_dnat": format_block(dst_trans)  # Translated Destination
+#             }
+#         }
+
+
+# class Detail_Juniper_Parser2:
+#     def __init__(self, config_text: str):
+#         self.config_text = config_text
+#         self.lines = config_text.splitlines()
+#
+#     def _find_juniper_pool_content(self, pool_name: str) -> list:
+#         """Надежно извлекает IP-адреса и параметры из пулов Juniper любого уровня вложенности"""
+#         clean_name = pool_name.strip('"\'')
+#         i = 0
+#         n = len(self.lines)
+#         results = []
+#
+#         while i < n:
+#             line = self.lines[i].strip()
+#             if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
+#                 j = i + 1
+#                 brace_count = 1
+#                 while j < n:
+#                     sub = self.lines[j].strip()
+#                     if "{" in sub:
+#                         brace_count += sub.count("{")
+#                     if "}" in sub:
+#                         brace_count -= sub.count("}")
+#                         if brace_count <= 0:
+#                             break
+#
+#                     if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
+#                         j += 1
+#                         continue
+#
+#                     if sub.endswith(";"):
+#                         clean_sub = sub.rstrip(";")
+#                         if "/" in clean_sub or "." in clean_sub:
+#                             if clean_sub.startswith("address "):
+#                                 clean_sub = clean_sub.replace("address", "").strip()
+#                             results.append(clean_sub)
+#                         else:
+#                             results.append(clean_sub)
+#
+#                     j += 1
+#                 break
+#             i += 1
+#
+#         return results if results else [f"pool: {clean_name}"]
+#
+#     def _parse_address_field(self, line_str: str) -> list:
+#         res = []
+#         if "[" in line_str and "]" in line_str:
+#             match = re.search(r'\[(.*?)\]', line_str)
+#             if match:
+#                 items = match.group(1).split()
+#                 for item in items:
+#                     res.append(item.strip(';'))
+#         else:
+#             val = line_str.replace("source-address", "").replace("destination-address", "").strip('; ')
+#             if val:
+#                 res.append(val)
+#         return res
+#
+#     def get_details(self, line_num: int):
+#         if not (1 <= line_num <= len(self.lines)):
+#             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+#
+#         rule_start_idx = -1
+#         for idx in range(line_num - 1, -1, -1):
+#             if self.lines[idx].strip().startswith("rule "):
+#                 rule_start_idx = idx
+#                 break
+#
+#         if rule_start_idx == -1:
+#             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+#
+#         rule_lines = []
+#         brace_count = 0
+#         started = False
+#         for idx in range(rule_start_idx, len(self.lines)):
+#             l = self.lines[idx]
+#             rule_lines.append(l.strip())
+#             if "{" in l:
+#                 brace_count += l.count("{")
+#                 started = True
+#             if "}" in l:
+#                 brace_count -= l.count("}")
+#                 if started and brace_count <= 0:
+#                     break
+#
+#         src_addrs = []
+#         dst_addrs = []
+#         protocols = []
+#         dst_ports = []
+#
+#         source_nat_pool = ""
+#         dest_nat_pool = ""
+#         static_nat_prefixes = []
+#         is_interface_snat = False
+#
+#         is_match_block = False
+#         is_then_block = False
+#         is_snat_block = False
+#         is_dnat_block = False
+#         is_static_nat_block = False
+#         is_prefix_subblock = False
+#         is_pool_subblock = False
+#         is_port_subblock = False
+#
+#         # --- ОБХОД СТРОК ПРАВИЛА ---
+#         for l in rule_lines:
+#             if "match {" in l:
+#                 is_match_block = True
+#                 continue
+#             elif "then {" in l:
+#                 is_match_block = False
+#                 is_then_block = True
+#                 continue
+#             elif "source-nat {" in l:
+#                 is_snat_block = True
+#                 continue
+#             elif "destination-nat {" in l:
+#                 is_dnat_block = True
+#                 continue
+#             elif "static-nat {" in l:
+#                 is_static_nat_block = True
+#                 continue
+#             elif "prefix {" in l:
+#                 is_prefix_subblock = True
+#                 continue
+#             elif "pool {" in l:
+#                 is_pool_subblock = True
+#                 continue
+#             elif "destination-port {" in l:
+#                 is_port_subblock = True
+#                 continue
+#             elif l == "}":
+#                 if is_prefix_subblock:
+#                     is_prefix_subblock = False
+#                 elif is_pool_subblock:
+#                     is_pool_subblock = False
+#                 elif is_port_subblock:
+#                     is_port_subblock = False
+#                 elif is_snat_block or is_dnat_block or is_static_nat_block:
+#                     is_snat_block = False
+#                     is_dnat_block = False
+#                     is_static_nat_block = False
+#                 elif is_match_block or is_then_block:
+#                     is_match_block = False
+#                     is_then_block = False
+#                 continue
+#
+#             # Разбор секции match
+#             if is_match_block:
+#                 if "source-address" in l:
+#                     src_addrs.extend(self._parse_address_field(l))
+#                 elif "destination-address" in l:
+#                     dst_addrs.extend(self._parse_address_field(l))
+#                 elif "protocol" in l:
+#                     proto_val = l.replace("protocol", "").strip('; ')
+#                     if proto_val not in protocols:
+#                         protocols.append(proto_val)
+#                 elif is_port_subblock and l.endswith(";"):
+#                     p = l.rstrip(';')
+#                     if p not in dst_ports:
+#                         dst_ports.append(p)
+#                 elif not is_port_subblock and "port" in l:
+#                     parts = l.split()
+#                     for p in parts:
+#                         clean_p = p.rstrip(';')
+#                         if clean_p.isdigit() and clean_p not in dst_ports:
+#                             dst_ports.append(clean_p)
+#
+#             # Разбор секции then (NAT)
+#             if is_then_block:
+#                 if "interface;" in l:
+#                     is_interface_snat = True
+#
+#                 if is_pool_subblock and l.endswith(";"):
+#                     p_name = l.rstrip(';')
+#                     if is_snat_block:
+#                         source_nat_pool = p_name
+#                     elif is_dnat_block:
+#                         dest_nat_pool = p_name
+#
+#                 if is_prefix_subblock and l.endswith(";"):
+#                     pref_val = l.rstrip(";")
+#                     if pref_val not in static_nat_prefixes:
+#                         static_nat_prefixes.append(pref_val)
+#
+#         # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
+#
+#         # Формат суффикса портов через двоеточие
+#         port_suffix = f":{', '.join(dst_ports)}" if dst_ports else ""
+#
+#         # 1. Source NAT
+#         src_orig = "\n".join(src_addrs) if src_addrs else "any"
+#
+#         if is_interface_snat:
+#             src_trans = "Interface IP (PAT)"
+#         elif source_nat_pool:
+#             pool_lines = self._find_juniper_pool_content(source_nat_pool)
+#             src_trans = "\n".join(pool_lines)
+#         else:
+#             src_trans = "—"
+#
+#         # 2. Destination NAT / Static NAT
+#         dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
+#
+#         if dst_base != "any" and port_suffix:
+#             dst_orig = f"{dst_base}{port_suffix}"
+#         else:
+#             proto_info = f" (proto: {', '.join(protocols)})" if protocols else ""
+#             port_info = f" (port: {', '.join(dst_ports)})" if dst_ports else ""
+#             dst_orig = f"{dst_base}{proto_info}{port_info}"
+#
+#         # Определяем Translated Destination
+#         if static_nat_prefixes:
+#             # Static NAT prefix мапит в указанный внутренний префикс
+#             formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
+#             dst_trans = "\n".join(formatted_static)
+#         elif dest_nat_pool:
+#             mapped_items = self._find_juniper_pool_content(dest_nat_pool)
+#             formatted_mapped = []
+#             for item in mapped_items:
+#                 if " port " in item:
+#                     ip_part, p_part = item.split(" port ")
+#                     formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
+#                 else:
+#                     formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
+#             dst_trans = "\n".join(formatted_mapped)
+#         else:
+#             dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
+#
+#         if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
+#             dst_trans = dst_orig
+#
+#         def format_block(val):
+#             if not val:
+#                 return "—"
+#             clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+#             return "\n".join(clean_lines) if clean_lines else "—"
+#
+#         return {
+#             "forms": {
+#                 "pre_snat": format_block(src_orig),
+#                 "post_snat": format_block(src_trans),
+#                 "pre_dnat": format_block(dst_trans),
+#                 "post_dnat": format_block(dst_orig)
+#             }
+#         }
+
+
+# class Detail_Juniper_Parser4:
+#     def __init__(self, config_text: str):
+#         self.config_text = config_text
+#         self.lines = config_text.splitlines()
+#         # Парсим глобальные/локальные address-book и address-set при инициализации
+#         self.addr_map, self.set_map = self._parse_address_books_and_sets()
+#
+#     def _parse_address_books_and_sets(self):
+#         """Парсит global/security address-book и address-set для подстановки реальных IP"""
+#         addr_map = {}
+#         set_map = {}
+#
+#         i = 0
+#         n = len(self.lines)
+#         while i < n:
+#             line = self.lines[i].strip()
+#             if line.startswith("address ") and not line.startswith("address-set"):
+#                 parts = line.split()
+#                 if len(parts) >= 3:
+#                     addr_map[parts[1].strip('"\'')] = parts[2].rstrip(";")
+#                 elif len(parts) == 2 and i + 1 < n:
+#                     addr_name = parts[1].strip('"\'')
+#                     j = i + 1
+#                     while j < n and "}" not in self.lines[j]:
+#                         sub = self.lines[j].strip().rstrip(";")
+#                         if "/" in sub or "." in sub:
+#                             addr_map[addr_name] = sub
+#                             break
+#                         j += 1
+#
+#             elif line.startswith("address-set ") and line.endswith("{"):
+#                 set_name = line.split()[1].strip('"\'')
+#                 set_members = []
+#                 j = i + 1
+#                 brace_count = 1
+#                 while j < n and brace_count > 0:
+#                     sub = self.lines[j].strip()
+#                     if "{" in sub:
+#                         brace_count += sub.count("{")
+#                     if "}" in sub:
+#                         brace_count -= sub.count("}")
+#                         if brace_count <= 0:
+#                             break
+#                     if sub.startswith("address "):
+#                         set_members.append(sub.replace("address", "").rstrip(";").strip('"\' '))
+#                     j += 1
+#                 set_map[set_name] = set_members
+#                 i = j
+#             i += 1
+#
+#         def resolve_set(s_name, visited=None):
+#             if visited is None:
+#                 visited = set()
+#             if s_name in visited:
+#                 return []
+#             visited.add(s_name)
+#             resolved_ips = []
+#             for m in set_map.get(s_name, []):
+#                 if m in addr_map:
+#                     resolved_ips.append(addr_map[m])
+#                 elif m in set_map:
+#                     resolved_ips.extend(resolve_set(m, visited))
+#                 else:
+#                     resolved_ips.append(m)
+#             return resolved_ips
+#
+#         return addr_map, {s_name: resolve_set(s_name) for s_name in set_map}
+#
+#     def _resolve_name_or_ip(self, raw_token: str) -> list:
+#         clean = raw_token.strip('; "')
+#         if clean in self.addr_map:
+#             return [self.addr_map[clean]]
+#         elif clean in self.set_map:
+#             return self.set_map[clean]
+#         else:
+#             return [clean]
+#
+#     def _find_juniper_pool_content(self, pool_name: str) -> list:
+#         """Надежно извлекает IP-адреса и параметры из пулов Juniper любого уровня вложенности"""
+#         clean_name = pool_name.strip('"\'')
+#         i = 0
+#         n = len(self.lines)
+#         results = []
+#
+#         while i < n:
+#             line = self.lines[i].strip()
+#             if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
+#                 j = i + 1
+#                 brace_count = 1
+#                 while j < n:
+#                     sub = self.lines[j].strip()
+#                     if "{" in sub:
+#                         brace_count += sub.count("{")
+#                     if "}" in sub:
+#                         brace_count -= sub.count("}")
+#                         if brace_count <= 0:
+#                             break
+#
+#                     if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
+#                         j += 1
+#                         continue
+#
+#                     if sub.endswith(";"):
+#                         clean_sub = sub.rstrip(";")
+#                         if clean_sub.startswith("address "):
+#                             clean_sub = clean_sub.replace("address", "").strip()
+#
+#                         # Сохраняем строку в любом виде (будь то IP с портом или без)
+#                         results.append(clean_sub)
+#
+#                     j += 1
+#                 break
+#             i += 1
+#
+#         return results if results else [f"pool: {clean_name}"]
+#
+#     def _parse_address_field(self, line_str: str) -> list:
+#         res = []
+#         clean_line = line_str.replace("source-address", "").replace("destination-address", "").strip()
+#
+#         if "[" in clean_line and "]" in clean_line:
+#             match = re.search(r'\[(.*?)\]', clean_line)
+#             if match:
+#                 items = match.group(1).split()
+#                 for item in items:
+#                     res.extend(self._resolve_name_or_ip(item))
+#         else:
+#             val = clean_line.strip('; ')
+#             if val:
+#                 res.extend(self._resolve_name_or_ip(val))
+#         return res
+#
+#     def get_details(self, line_num: int):
+#         if not (1 <= line_num <= len(self.lines)):
+#             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+#
+#         rule_start_idx = -1
+#         for idx in range(line_num - 1, -1, -1):
+#             if self.lines[idx].strip().startswith("rule "):
+#                 rule_start_idx = idx
+#                 break
+#
+#         if rule_start_idx == -1:
+#             return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+#
+#         rule_lines = []
+#         brace_count = 0
+#         started = False
+#         for idx in range(rule_start_idx, len(self.lines)):
+#             l = self.lines[idx]
+#             rule_lines.append(l.strip())
+#             if "{" in l:
+#                 brace_count += l.count("{")
+#                 started = True
+#             if "}" in l:
+#                 brace_count -= l.count("}")
+#                 if started and brace_count <= 0:
+#                     break
+#
+#         src_addrs = []
+#         dst_addrs = []
+#         protocols = []
+#         dst_ports = []
+#
+#         source_nat_pool = ""
+#         dest_nat_pool = ""
+#         static_nat_prefixes = []
+#         is_interface_snat = False
+#
+#         is_match_block = False
+#         is_then_block = False
+#         is_snat_block = False
+#         is_dnat_block = False
+#         is_static_nat_block = False
+#         is_prefix_subblock = False
+#         is_pool_subblock = False
+#         is_port_subblock = False
+#
+#         # --- ОБХОД СТРОК ПРАВИЛА ---
+#         for l in rule_lines:
+#             if "match {" in l:
+#                 is_match_block = True
+#                 continue
+#             elif "then {" in l:
+#                 is_match_block = False
+#                 is_then_block = True
+#                 continue
+#             elif "source-nat {" in l:
+#                 is_snat_block = True
+#                 continue
+#             elif "destination-nat {" in l:
+#                 is_dnat_block = True
+#                 continue
+#             elif "static-nat {" in l:
+#                 is_static_nat_block = True
+#                 continue
+#             elif "prefix {" in l:
+#                 is_prefix_subblock = True
+#                 continue
+#             elif "pool {" in l:
+#                 is_pool_subblock = True
+#                 continue
+#             elif "destination-port {" in l:
+#                 is_port_subblock = True
+#                 continue
+#             elif l == "}":
+#                 if is_prefix_subblock:
+#                     is_prefix_subblock = False
+#                 elif is_pool_subblock:
+#                     is_pool_subblock = False
+#                 elif is_port_subblock:
+#                     is_port_subblock = False
+#                 elif is_snat_block or is_dnat_block or is_static_nat_block:
+#                     is_snat_block = False
+#                     is_dnat_block = False
+#                     is_static_nat_block = False
+#                 elif is_match_block or is_then_block:
+#                     is_match_block = False
+#                     is_then_block = False
+#                 continue
+#
+#             # Разбор секции match
+#             if is_match_block:
+#                 if "source-address" in l:
+#                     src_addrs.extend(self._parse_address_field(l))
+#                 elif "destination-address" in l:
+#                     dst_addrs.extend(self._parse_address_field(l))
+#                 elif "protocol" in l:
+#                     proto_val = l.replace("protocol", "").strip('; ')
+#                     if proto_val not in protocols:
+#                         protocols.append(proto_val)
+#                 elif is_port_subblock and l.endswith(";"):
+#                     p = l.rstrip(';')
+#                     if p not in dst_ports:
+#                         dst_ports.append(p)
+#                 elif not is_port_subblock and "port" in l:
+#                     parts = l.split()
+#                     for p in parts:
+#                         clean_p = p.rstrip(';')
+#                         if clean_p.isdigit() and clean_p not in dst_ports:
+#                             dst_ports.append(clean_p)
+#
+#             # Разбор секции then (NAT)
+#             if is_then_block:
+#                 if "interface;" in l:
+#                     is_interface_snat = True
+#
+#                 if is_pool_subblock and l.endswith(";"):
+#                     p_name = l.rstrip(';')
+#                     if is_snat_block:
+#                         source_nat_pool = p_name
+#                     elif is_dnat_block:
+#                         dest_nat_pool = p_name
+#
+#                 if is_prefix_subblock and l.endswith(";"):
+#                     pref_val = l.rstrip(";")
+#                     resolved_pref = self._resolve_name_or_ip(pref_val)
+#                     for rp in resolved_pref:
+#                         if rp not in static_nat_prefixes:
+#                             static_nat_prefixes.append(rp)
+#
+#         # --- ФОРМИРОВАНИЕ ИТОГОВЫХ КАРТОЧЕК ---
+#
+#         port_suffix = f":{', '.join(dst_ports)}" if dst_ports else ""
+#
+#         # 1. Source NAT (если нет SNAT, дублируем исходный адрес, чтобы не было "-")
+#         src_orig = "\n".join(src_addrs) if src_addrs else "any"
+#
+#         if is_interface_snat:
+#             src_trans = "Interface IP (PAT)"
+#         elif source_nat_pool:
+#             pool_lines = self._find_juniper_pool_content(source_nat_pool)
+#             src_trans = "\n".join(pool_lines)
+#         else:
+#             src_trans = src_orig  # Теперь здесь не "-", а дубль src_orig
+#
+#         # 2. Destination NAT / Static NAT
+#         dst_base = "\n".join(dst_addrs) if dst_addrs else "any"
+#
+#         if dst_base != "any" and port_suffix:
+#             dst_orig = f"{dst_base}{port_suffix}"
+#         else:
+#             proto_info = f" (proto: {', '.join(protocols)})" if protocols else ""
+#             port_info = f" (port: {', '.join(dst_ports)})" if dst_ports else ""
+#             dst_orig = f"{dst_base}{proto_info}{port_info}"
+#
+#         # Определяем Translated Destination
+#         # Определяем Translated Destination
+#         if static_nat_prefixes:
+#             formatted_static = [f"{p}{port_suffix}" if port_suffix else p for p in static_nat_prefixes]
+#             dst_trans = "\n".join(formatted_static)
+#         elif dest_nat_pool:
+#             mapped_items = self._find_juniper_pool_content(dest_nat_pool)
+#             formatted_mapped = []
+#             for item in mapped_items:
+#                 if " port " in item:
+#                     ip_part, p_part = item.split(" port ")
+#                     formatted_mapped.append(f"{ip_part.strip()}:{p_part.strip()}")
+#                 else:
+#                     formatted_mapped.append(f"{item}{port_suffix}" if port_suffix else item)
+#             dst_trans = "\n".join(formatted_mapped)
+#         else:
+#             dst_trans = dst_orig if (source_nat_pool or is_interface_snat) else "—"
+#         if (source_nat_pool or is_interface_snat) and not dest_nat_pool and not static_nat_prefixes:
+#             dst_trans = dst_orig
+#
+#         def format_block(val):
+#             if not val:
+#                 return "—"
+#             clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+#             return "\n".join(clean_lines) if clean_lines else "—"
+#
+#         return {
+#             "forms": {
+#                 "pre_snat": format_block(src_orig),
+#                 "post_snat": format_block(src_trans),
+#                 "pre_dnat": format_block(dst_orig),
+#                 "post_dnat": format_block(dst_trans)
+#             }
+#         }
