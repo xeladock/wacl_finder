@@ -3182,7 +3182,7 @@ class Detail_Juniper_Parser:
         self.lines = config_text.splitlines()
 
     def _find_juniper_pool_content(self, pool_name: str) -> list:
-        """Надежно извлекает IP-адреса и параметры из пулов Juniper любого уровня вложенности"""
+        """Надежный поиск и распаковка пулов Juniper с игнорированием routing-instance"""
         clean_name = pool_name.strip('"\'')
         i = 0
         n = len(self.lines)
@@ -3193,8 +3193,30 @@ class Detail_Juniper_Parser:
             if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
                 j = i + 1
                 brace_count = 1
+                in_routing_instance = False
+                routing_brace_count = 0
+
                 while j < n:
                     sub = self.lines[j].strip()
+
+                    # Пропускаем блок routing-instance целиком, чтобы слово "default" не попадало в IP
+                    if "routing-instance" in sub:
+                        in_routing_instance = True
+                        if "{" in sub:
+                            routing_brace_count += sub.count("{")
+                        j += 1
+                        continue
+
+                    if in_routing_instance:
+                        if "{" in sub:
+                            routing_brace_count += sub.count("{")
+                        if "}" in sub:
+                            routing_brace_count -= sub.count("}")
+                            if routing_brace_count <= 0:
+                                in_routing_instance = False
+                        j += 1
+                        continue
+
                     if "{" in sub:
                         brace_count += sub.count("{")
                     if "}" in sub:
@@ -3214,12 +3236,51 @@ class Detail_Juniper_Parser:
                             results.append(clean_sub)
                         else:
                             results.append(clean_sub)
-
                     j += 1
                 break
             i += 1
 
         return results if results else [f"pool: {clean_name}"]
+
+    # def _find_juniper_pool_content(self, pool_name: str) -> list:
+    #     """Надежно извлекает IP-адреса и параметры из пулов Juniper любого уровня вложенности"""
+    #     clean_name = pool_name.strip('"\'')
+    #     i = 0
+    #     n = len(self.lines)
+    #     results = []
+    #
+    #     while i < n:
+    #         line = self.lines[i].strip()
+    #         if line.startswith(f"pool {clean_name}") or (line.startswith("pool") and clean_name in line):
+    #             j = i + 1
+    #             brace_count = 1
+    #             while j < n:
+    #                 sub = self.lines[j].strip()
+    #                 if "{" in sub:
+    #                     brace_count += sub.count("{")
+    #                 if "}" in sub:
+    #                     brace_count -= sub.count("}")
+    #                     if brace_count <= 0:
+    #                         break
+    #
+    #                 if not sub or sub in ("{", "}") or sub.startswith("description") or sub.startswith("address {"):
+    #                     j += 1
+    #                     continue
+    #
+    #                 if sub.endswith(";"):
+    #                     clean_sub = sub.rstrip(";")
+    #                     if "/" in clean_sub or "." in clean_sub:
+    #                         if clean_sub.startswith("address "):
+    #                             clean_sub = clean_sub.replace("address", "").strip()
+    #                         results.append(clean_sub)
+    #                     else:
+    #                         results.append(clean_sub)
+    #
+    #                 j += 1
+    #             break
+    #         i += 1
+    #
+    #     return results if results else [f"pool: {clean_name}"]
 
     def _parse_address_field(self, line_str: str) -> list:
         res = []
