@@ -3478,8 +3478,8 @@ class Detail_Juniper_Parser:
             "forms": {
                 "pre_snat": format_block(src_orig),
                 "post_snat": format_block(src_trans),
-                "pre_dnat": format_block(dst_trans),
-                "post_dnat": format_block(dst_orig)
+                "pre_dnat": format_block(dst_orig),
+                "post_dnat": format_block(dst_trans)
             }
         }
 
