@@ -3370,7 +3370,7 @@ class Detail_Juniper_Parser:
         src_orig = "\n".join(src_addrs) if src_addrs else "any"
 
         if is_interface_snat:
-            src_trans = "Interface IP (PAT)"
+            src_trans = "Interface IP (Dynamic PAT)"
         elif source_nat_pool:
             pool_lines = self._find_juniper_pool_content(source_nat_pool)
             src_trans = "\n".join(pool_lines)
