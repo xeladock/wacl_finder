@@ -1,6 +1,6 @@
 # unpack_nat_core.py
 import os
-from unpack_nat_parser import (CiscoASA_NAT_Parser, CiscoIOS_NAT_Parser, CiscoIOSXE_NAT_Parser, CiscoFXOS_NAT_Parser,Fortigate_NAT_Parser,Juniper_NAT_Parser,Huawei_NAT_Parser, Eltex_NAT_Parser)
+from unpack_nat_parser import (CiscoASA_NAT_Parser, CiscoIOS_NAT_Parser, CiscoIOSXE_NAT_Parser, CiscoFXOS_NAT_Parser,Fortigate_NAT_Parser,Juniper_NAT_Parser,Huawei_NAT_Parser, Eltex_NAT_Parser, Cisco_PIX_NAT_Parser)
 from path import DATA_DIR
 BASE_DIR = DATA_DIR + "/config_files_clear"
 
@@ -34,10 +34,14 @@ def get_object_group(device):
         "Huawei VRP":Huawei_NAT_Parser,
         "Eltex":Eltex_NAT_Parser,
         "Eltex ESR": Eltex_NAT_Parser,
+        "Cisco PIX": Cisco_PIX_NAT_Parser,
+
         # При необходимости здесь можно добавить другие вендоры в будущем
     }
 
-    parser_class = detect_vendor_map.get(vendor)
+    try:
+        parser_class = detect_vendor_map.get(vendor)
+    except: parser_class = None
     if not parser_class:
         return None, None, "Вендор не поддерживается или не имеет функции NAT."
 

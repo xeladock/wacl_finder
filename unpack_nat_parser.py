@@ -1554,7 +1554,6 @@ class Huawei_NAT_Parser:
         return False
 
 
-
 class Eltex_NAT_Parser:
     def __init__(self, config_text: str):
         self.config_text = config_text
@@ -1647,7 +1646,7 @@ class Eltex_NAT_Parser:
         return pools
 
     def parse_all_nat_rules(self):
-        """Надежный парсер правил nat source в Eltex ESR"""
+        """Надежный парсер правил nat source в Eltex ESR с исключением off-правил и учетом PAT"""
         rules = []
         i = 0
         n = len(self.lines)
@@ -1678,25 +1677,35 @@ class Eltex_NAT_Parser:
                 block_text = "\n".join(rule_lines)
                 block_lower = block_text.lower()
 
-                # Учитываем только включенные правила без disable
-                if is_enabled and "disable" not in block_lower:
-                    if "netmap" in block_lower:
-                        nat_type = "Eltex Source NAT (Netmap)"
-                    elif "off" in block_lower:
-                        nat_type = "Eltex Source NAT (Bypass / Off)"
-                    elif "interface" in block_lower:
-                        nat_type = "Eltex Source NAT (Interface / Overload)"
-                    else:
-                        nat_type = "Eltex Source NAT Rule"
+                # 1. Исключаем неактивные правила, со статусом disable или action source-nat off
+                if not is_enabled or "disable" in block_lower or "action source-nat off" in block_lower:
+                    i = j
+                    continue
 
-                    rules.append({
-                        "line_number": i + 1,
-                        "nat_type": nat_type,
-                        "real_interface": "inside",
-                        "mapped_interface": "outside",
-                        "raw_line": block_text,
-                        "details": block_text
-                    })
+                # 2. Определяем наличие протокола (PAT)
+                has_pat = "match protocol" in block_lower
+
+                # 3. Формируем тип трансляции
+                if "netmap" in block_lower:
+                    base_type = "Eltex Source NAT (Netmap)"
+                elif "interface" in block_lower:
+                    base_type = "Eltex Source NAT (Interface / Overload)"
+                else:
+                    base_type = "Eltex Source NAT Rule"
+
+                if has_pat:
+                    nat_type = base_type.replace("Source NAT", "Source NAT/PAT")
+                else:
+                    nat_type = base_type
+
+                rules.append({
+                    "line_number": i + 1,
+                    "nat_type": nat_type,
+                    "real_interface": "inside",
+                    "mapped_interface": "outside",
+                    "raw_line": block_text,
+                    "details": block_text
+                })
 
                 i = j
             i += 1
@@ -1754,6 +1763,282 @@ class Eltex_NAT_Parser:
             return True
 
         return False
+
+
+class Cisco_PIX_NAT_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+
+    def parse_all_nat_rules(self):
+        """Парсит правила nat и static из конфигурации Cisco PIX"""
+        rules = []
+
+        for idx, line in enumerate(self.lines):
+            line_str = line.strip()
+
+            # Пропускаем комментарии и пустые строки
+            if not line_str or line_str.startswith("!") or line_str.startswith(";"):
+                continue
+
+            # Ищем строки, начинающиеся с nat или static
+            if line_str.startswith("nat ") or line_str.startswith("static "):
+                block_lower = line_str.lower()
+
+                # Классифицируем тип трансляции для интерфейса/представления
+                if line_str.startswith("static"):
+                    if "tcp" in block_lower or "udp" in block_lower:
+                        nat_type = "Cisco PIX Static NAT/PAT (Port Forwarding)"
+                    else:
+                        nat_type = "Cisco PIX Static NAT"
+                else:
+                    if "access-list" in block_lower:
+                        nat_type = "Cisco PIX Dynamic NAT (ACL)"
+                    else:
+                        nat_type = "Cisco PIX Dynamic NAT/PAT"
+
+                rules.append({
+                    "line_number": idx + 1,
+                    "nat_type": nat_type,
+                    "real_interface": self._extract_source_interface(line_str),
+                    "mapped_interface": self._extract_destination_interface(line_str),
+                    "raw_line": line_str,
+                    "details": line_str
+                })
+
+        return rules
+
+    def _extract_source_interface(self, line: str) -> str:
+        """Извлекает исходный интерфейс из скобок, например nat (inside) -> inside"""
+        match = re.search(r'\(([^,\)]+)', line)
+        if match:
+            return match.group(1).strip()
+        return "unknown"
+
+    def _extract_destination_interface(self, line: str) -> str:
+        """Для static формата (dmz,inside) извлекает целевой интерфейс"""
+        match = re.search(r'\(([^,]+),\s*([^\)]+)\)', line)
+        if match:
+            return match.group(2).strip()
+        return "outside"
+
+    def rule_matches_query(self, rule, query_str: str) -> bool:
+        """Интеллектуальный поиск для Cisco PIX правил"""
+        if not query_str or query_str.lower() == "any":
+            return True
+
+        query_lower = query_str.lower().strip()
+        block_text = rule.get("raw_line", "").lower()
+
+        # Поиск по подсетям, IP или ключевым словам в строке правила
+        if query_lower in block_text:
+            return True
+
+        # Простой поиск по порту (если в запросе цифра)
+        if query_lower.isdigit():
+            if f" {query_lower} " in f" {block_text} ":
+                return True
+
+        return False
+# class Eltex_NAT_Parser2:
+#     def __init__(self, config_text: str):
+#         self.config_text = config_text
+#         self.lines = config_text.splitlines()
+#         self.net_objects, self.net_groups = self._parse_eltex_objects()
+#         self.pools = self._parse_eltex_pools()
+#
+#     def _parse_eltex_objects(self):
+#         """Парсит многострочные сетевые объекты и группы объектов Eltex ESR"""
+#         objects = {}
+#         groups = {}
+#         i = 0
+#         n = len(self.lines)
+#
+#         while i < n:
+#             line = self.lines[i].strip()
+#             if line.startswith("object-group network"):
+#                 parts = line.split()
+#                 if len(parts) >= 3:
+#                     obj_name = parts[2].lower()  # Приводим к lower для точного поиска
+#                 elif len(parts) == 2:
+#                     obj_name = parts[1].lower()
+#                 else:
+#                     i += 1
+#                     continue
+#
+#                 nets = []
+#                 tokens = line.replace(";", "").split()
+#                 for idx, t in enumerate(tokens):
+#                     if t in ["ip", "prefix"] and idx + 1 < len(tokens):
+#                         try:
+#                             net = ipaddress.ip_network(tokens[idx + 1], strict=False)
+#                             nets.append(net)
+#                         except ValueError:
+#                             pass
+#
+#                 # Читаем тело объекта до 'exit' или следующего блока
+#                 j = i + 1
+#                 while j < n:
+#                     sub_line = self.lines[j].strip()
+#                     if sub_line == "exit" or sub_line.startswith("object-group") or sub_line.startswith("nat source"):
+#                         break
+#
+#                     sub_tokens = sub_line.replace(";", "").split()
+#                     for idx, t in enumerate(sub_tokens):
+#                         if t in ["ip", "prefix"] and idx + 1 < len(sub_tokens):
+#                             try:
+#                                 net = ipaddress.ip_network(sub_tokens[idx + 1], strict=False)
+#                                 nets.append(net)
+#                             except ValueError:
+#                                 pass
+#                     j += 1
+#
+#                 if nets:
+#                     objects[obj_name] = nets
+#                     groups[obj_name] = nets
+#                 i = j
+#             i += 1
+#         return objects, groups
+#
+#     def _parse_eltex_pools(self):
+#         """Парсит пулы nat source"""
+#         pools = {}
+#         curr_pool = None
+#         in_nat_source = False
+#
+#         for line in self.lines:
+#             line_str = line.strip()
+#             if line_str.startswith("nat source"):
+#                 in_nat_source = True
+#                 continue
+#             if in_nat_source and line_str == "exit" and not curr_pool:
+#                 break
+#
+#             if in_nat_source:
+#                 if line_str.startswith("pool ") and "{" in line_str:
+#                     curr_pool = line_str.split()[1].lower()
+#                     pools[curr_pool] = []
+#                 elif curr_pool:
+#                     if line_str == "}":
+#                         curr_pool = None
+#                     else:
+#                         parts = line_str.replace(";", "").split()
+#                         for p in parts:
+#                             try:
+#                                 net = ipaddress.ip_network(p, strict=False)
+#                                 pools[curr_pool].append(net)
+#                             except ValueError:
+#                                 pass
+#         return pools
+#
+#     def parse_all_nat_rules(self):
+#         """Надежный парсер правил nat source в Eltex ESR"""
+#         rules = []
+#         i = 0
+#         n = len(self.lines)
+#         in_nat_source = False
+#
+#         while i < n:
+#             line = self.lines[i].strip()
+#
+#             if line.startswith("nat source"):
+#                 in_nat_source = True
+#                 i += 1
+#                 continue
+#
+#             if in_nat_source and line.startswith("rule "):
+#                 rule_lines = [line]
+#                 is_enabled = False
+#
+#                 j = i + 1
+#                 while j < n:
+#                     sub_line = self.lines[j].strip()
+#                     if sub_line == "enable":
+#                         is_enabled = True
+#                     rule_lines.append(sub_line)
+#                     if sub_line == "exit":
+#                         break
+#                     j += 1
+#
+#                 block_text = "\n".join(rule_lines)
+#                 block_lower = block_text.lower()
+#
+#                 # Учитываем только включенные правила без disable
+#                 if is_enabled and "disable" not in block_lower:
+#                     if "netmap" in block_lower:
+#                         nat_type = "Eltex Source NAT (Netmap)"
+#                     elif "off" in block_lower:
+#                         nat_type = "Eltex Source NAT (Bypass / Off)"
+#                     elif "interface" in block_lower:
+#                         nat_type = "Eltex Source NAT (Interface / Overload)"
+#                     else:
+#                         nat_type = "Eltex Source NAT Rule"
+#
+#                     rules.append({
+#                         "line_number": i + 1,
+#                         "nat_type": nat_type,
+#                         "real_interface": "inside",
+#                         "mapped_interface": "outside",
+#                         "raw_line": block_text,
+#                         "details": block_text
+#                     })
+#
+#                 i = j
+#             i += 1
+#
+#         return rules
+#
+#     def rule_matches_query(self, rule, query_str: str) -> bool:
+#         """Интеллектуальный поиск для Eltex ESR с распаковкой объектов и подсетей"""
+#         if not query_str or query_str.lower() == "any":
+#             return True
+#
+#         query_lower = query_str.lower().strip()
+#         block_text = rule.get("raw_line", "").lower()
+#
+#         # 1. Поиск по порту
+#         if "/" not in query_lower and query_lower.isdigit():
+#             target_port = int(query_lower)
+#             words = block_text.replace(";", "").split()
+#             for w in words:
+#                 if w.isdigit() and int(w) == target_port:
+#                     return True
+#
+#         # 2. Поиск по IP / подсетям с распаковкой объектов, групп и пулов
+#         try:
+#             target_net = ipaddress.ip_network(query_lower, strict=False)
+#             words = block_text.replace(";", "").split()
+#
+#             for word in words:
+#                 if word in self.net_groups:
+#                     for net in self.net_groups[word]:
+#                         if target_net.overlaps(net):
+#                             return True
+#                 if word in self.net_objects:
+#                     for net in self.net_objects[word]:
+#                         if target_net.overlaps(net):
+#                             return True
+#                 if word in self.pools:
+#                     for net in self.pools[word]:
+#                         if target_net.overlaps(net):
+#                             return True
+#
+#             for word in words:
+#                 try:
+#                     net = ipaddress.ip_network(word, strict=False)
+#                     if target_net.overlaps(net):
+#                         return True
+#                 except ValueError:
+#                     pass
+#             return False
+#         except ValueError:
+#             pass
+#
+#         # 3. Общий текстовый поиск
+#         if query_lower in block_text:
+#             return True
+#
+#         return False
 
 
 # =====
@@ -3597,5 +3882,494 @@ class Detail_Juniper_Parser:
                 "post_snat": format_block(src_trans),
                 "pre_dnat": format_block(dst_orig),
                 "post_dnat": format_block(dst_trans)
+            }
+        }
+
+class Detail_Eltex_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+        # Можно будет сразу распарсить глобальные object-group, если они есть в конфиге Eltex
+        self._net_groups, self._port_groups = self._parse_eltex_object_groups()
+
+    def _get_group_values(self, group_dict, target_name):
+        """Ищет группу в словаре без учета регистра, предотвращая конфликты"""
+        target_lower = target_name.strip('"\'').lower()
+        for k, v in group_dict.items():
+            if k.lower() == target_lower:
+                return v
+        return None
+
+    def _parse_eltex_object_groups(self):
+        """Парсит object-group network и object-group service, сохраняя оригинальные ключи"""
+        net_groups = {}
+        port_groups = {}
+        i = 0
+        n = len(self.lines)
+
+        while i < n:
+            line = self.lines[i].strip()
+            if line.startswith("object-group network"):
+                parts = line.split()
+                if len(parts) >= 3:
+                    group_name = parts[2].strip('"\'')  # Сохраняем оригинал!
+                    net_groups[group_name] = []
+                    i += 1
+                    while i < n and "exit" not in self.lines[i].strip():
+                        sub = self.lines[i].strip()
+                        if "prefix" in sub or "ip address" in sub:
+                            addr = sub.replace("ip address", "").replace("ip prefix", "").replace("prefix", "").strip()
+                            if addr and addr not in net_groups[group_name]:
+                                net_groups[group_name].append(addr)
+                        i += 1
+            elif line.startswith("object-group service"):
+                parts = line.split()
+                if len(parts) >= 3:
+                    group_name = parts[2].strip('"\'')  # Сохраняем оригинал!
+                    port_groups[group_name] = []
+                    i += 1
+                    while i < n and "exit" not in self.lines[i].strip():
+                        sub = self.lines[i].strip()
+                        if sub:
+                            nums = re.findall(r'\d+', sub)
+                            for num in nums:
+                                if num not in port_groups[group_name]:
+                                    port_groups[group_name].append(num)
+                        i += 1
+            i += 1
+        return net_groups, port_groups
+    def get_details(self, line_num: int):
+        if not (1 <= line_num <= len(self.lines)):
+            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+
+        # 1. Ищем начало правила "rule <ID>" вверх от строки
+        rule_start_idx = -1
+        for idx in range(line_num - 1, -1, -1):
+            l_str = self.lines[idx].strip()
+            if l_str.startswith("rule "):
+                rule_start_idx = idx
+                break
+
+        if rule_start_idx == -1:
+            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+
+        # 2. Собираем тело правила до строки "exit"
+        rule_lines = []
+        for idx in range(rule_start_idx, len(self.lines)):
+            l = self.lines[idx]
+            rule_lines.append(l.strip())
+            if l.strip() == "exit":
+                break
+
+        block_text = "\n".join(rule_lines)
+        block_lower = block_text.lower()
+
+        # 3. Проверка на выключенное правило (off или отсутствие enable)
+        if "source-nat off" in block_lower:
+            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+
+        src_addrs = []
+        dst_addrs = []
+        protocols = []
+        dst_ports = []
+        snat_action_target = ""
+        is_interface_snat = False
+
+        # 4. Разбор строк правила Eltex
+        # 4. Разбор строк правила Eltex
+        for l in rule_lines:
+            # Source address
+            # Source address (всегда в lower() для поиска)
+            # Source address
+            if "source-address prefix" in l:
+                val = l.replace("match source-address prefix", "").strip()
+                if val:
+                    src_addrs.append(val)
+            elif "source-address object-group network" in l:
+                g_name = l.split("object-group network")[-1].strip()
+                found_vals = self._get_group_values(self._net_groups, g_name)
+                if found_vals is not None:
+                    src_addrs.extend(found_vals)
+                else:
+                    src_addrs.append(f"group: {g_name}")
+
+            # Destination address
+            if "destination-address prefix" in l:
+                val = l.replace("match destination-address prefix", "").strip()
+                if val:
+                    dst_addrs.append(val)
+            elif "destination-address object-group network" in l:
+                g_name = l.split("object-group network")[-1].strip()
+                found_vals = self._get_group_values(self._net_groups, g_name)
+                if found_vals is not None:
+                    dst_addrs.extend(found_vals)
+                else:
+                    dst_addrs.append(f"group: {g_name}")
+
+            # Protocol
+            if "match protocol" in l:
+                proto = l.replace("match protocol", "").strip()
+                if proto and proto not in protocols:
+                    protocols.append(proto)
+
+            # Ports
+                    # Ports
+            if "destination-port" in l:
+                if "object-group" in l:
+                    # Извлекаем имя группы после ключевого слова object-group (и убираем возможные service/network если есть)
+                    parts = l.split("object-group")
+                    if len(parts) > 1:
+                        pg_name = parts[1].replace("service", "").replace("network", "").strip().strip('"\'')
+                        found_ports = self._get_group_values(self._port_groups, pg_name)
+                        if found_ports is not None:
+                            dst_ports.extend(found_ports)
+                        else:
+                            dst_ports.append(pg_name)
+                else:
+                    p_val = l.replace("match destination-port", "").strip()
+                    if p_val:
+                        dst_ports.append(p_val)
+
+            # Actions (SNAT)
+            if "action source-nat interface" in l:
+                is_interface_snat = True
+            elif "action source-nat netmap" in l:
+                snat_action_target = l.replace("action source-nat netmap", "").strip()
+        # Формирование карточек (по аналогии с Juniper)
+        proto_str = protocols[0] if protocols else ""
+
+        if dst_ports and proto_str:
+            port_suffix = f":{proto_str}/{', '.join(dst_ports)}"
+        elif dst_ports:
+            port_suffix = f":{', '.join(dst_ports)}"
+        elif proto_str:
+            port_suffix = f":{proto_str}/any"
+        else:
+            port_suffix = ""
+
+        # Формирование карточек источников (Source NA
+        # Формирование карточек источников (Source NAT)
+        src_orig = "\n".join(src_addrs) if src_addrs else "any"
+
+        if is_interface_snat:
+            src_trans = "Interface IP (Dynamic PAT)"
+        elif snat_action_target:
+            src_trans = snat_action_target
+        else:
+            src_trans = src_orig
+
+        # Если оригинал и трансляция источника совпадают (нет SNAT), можно оставить оригинал или поставить "—"
+        # Для SNAT правила pre_snat = исходный IP, post_snat = транслированный.
+
+        # Формирование карточек назначения (Destination)
+        dst_base_list = dst_addrs if dst_addrs else ["any"]
+        if dst_base_list != ["any"] and port_suffix:
+            formatted_orig = [f"{addr}{port_suffix}" for addr in dst_base_list]
+            dst_orig = "\n".join(formatted_orig)
+        else:
+            dst_orig = "\n".join(dst_base_list)
+
+        # Так как это чистое SN правило, дестинация не меняется.
+        # Если префикс/оригинал совпадает с транзитом, делаем "—" для Translated Destination,
+        # либо приравниваем к оригинальному, если логика интерфейса требует отображения.
+        # По вашему запросу: убираем лишнее / приводим к "—", если нет DNAT.
+        dst_trans = dst_orig
+
+        def format_block(val):
+            if not val or val == "—":
+                return "—"
+            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+            return "\n".join(clean_lines) if clean_lines else "—"
+
+        # Если post_snat совпадает с pre_snat и это не интерфейс/нетмап, то трансляции по сути нет
+        final_post_snat = format_block(src_trans)
+        final_pre_snat = format_block(src_orig)
+
+        final_pre_dnat = format_block(dst_orig)
+        final_post_dnat = format_block(dst_trans)
+
+        return {
+            "forms": {
+                "pre_snat": final_pre_snat,
+                "post_snat": final_post_snat,
+                "pre_dnat": final_pre_dnat,
+                "post_dnat": final_post_dnat
+            }
+        }
+
+
+class Detail_PIX_Parser:
+    def __init__(self, config_text: str):
+        self.config_text = config_text
+        self.lines = config_text.splitlines()
+        self.name_mappings = self._parse_pix_names()
+        self.global_pools = self._parse_pix_globals()
+        self.acl_entries = self._parse_pix_acls()
+
+    def _parse_pix_names(self):
+        """Парсит строки вида: name 10.78.2.2 dc description AD Controller"""
+        names = {}
+        for line in self.lines:
+            l = line.strip()
+            if l.startswith("name "):
+                parts = l.split()
+                if len(parts) >= 3:
+                    ip_addr = parts[1]
+                    obj_name = parts[2].lower()
+                    names[obj_name] = ip_addr
+        return names
+
+    def _parse_pix_globals(self):
+        """Парсит команды global для пулов динамического NAT"""
+        globals_dict = {}
+        for line in self.lines:
+            l = line.strip()
+            if l.startswith("global "):
+                match_id = re.search(r'\([^\)]+\)\s+(\d+)', l)
+                if match_id:
+                    nat_id = match_id.group(1)
+                    if nat_id not in globals_dict:
+                        globals_dict[nat_id] = []
+                    globals_dict[nat_id].append(l)
+        return globals_dict
+
+    def _resolve_name_or_ip(self, token: str) -> str:
+        """Заменяет символьное имя (например, dc) на IP из словаря names, если оно там есть"""
+        token_lower = token.strip().lower()
+        if token_lower in self.name_mappings:
+            return f"{self.name_mappings[token_lower]}/32"
+        return token
+
+    def _get_target_interface(self, line: str) -> str:
+        """Извлекает исходящий/целевой интерфейс из скобок static (real_if, mapped_if)"""
+        match = re.search(r'\(([^,]+),\s*([^\)]+)\)', line)
+        if match:
+            return match.group(2).strip()
+        return "outside"
+
+    def _parse_pix_acls(self):
+        """Парсит строки access-list и извлекает часть начиная с 'permit ' (или 'deny ')"""
+        # Пример: access-list inside_nat_outbound_2 extended permit ip object-group DM_INLINE_NETWORK_2 host 10.64.255.78
+        # Результат для этого имени: ["permit ip object-group DM_INLINE_NETWORK_2 host 10.64.255.78"]
+        acls = {}
+        for line in self.lines:
+            l = line.strip()
+            if l.startswith("access-list "):
+                parts = l.split()
+                if len(parts) >= 3:
+                    acl_name = parts[1].lower()
+                    # Ищем позицию 'permit ' или 'deny ' в строке
+                    match = re.search(r'\b(permit\b.*)', l, flags=re.IGNORECASE)
+                    if not match:
+                        match = re.search(r'\b(deny\b.*)', l, flags=re.IGNORECASE)
+                    if match:
+                        rule_body = match.group(1).strip()
+                        acls.setdefault(acl_name, [])
+                        if rule_body not in acls[acl_name]:
+                            acls[acl_name].append(rule_body)
+        return acls
+
+    def _get_acl_entries(self, acl_name: str):
+        """Возвращает список строк 'permit ...' для заданного имени ACL"""
+        name_lower = acl_name.strip().lower()
+        if name_lower in self.acl_entries and self.acl_entries[name_lower]:
+            return self.acl_entries[name_lower]
+
+        # Запасной вариант: если в конфиге есть ACL с таким префиксом (например, inside_nat_outbound_2)
+        prefixed = []
+        for k, v in self.acl_entries.items():
+            if k.startswith(name_lower):
+                for item in v:
+                    if item not in prefixed:
+                        prefixed.append(item)
+        return prefixed
+
+    def _apply_netmask_if_present(self, addr: str, netmask: str | None, target_if: str) -> str:
+        """Раскрывает name/interface и при наличии netmask добавляет /префикс (или /маску)."""
+        if not addr or addr in ("any", "—"):
+            return addr
+
+        if addr.lower() == "interface":
+            base = f"interface {target_if}"
+            return f"{base}/{self._mask_to_prefix(netmask)}" if netmask else base
+
+        resolved = self._resolve_name_or_ip(addr)
+        # _resolve_name_or_ip может вернуть "10.78.2.2/32" — берем чистый IP, если явно задан netmask
+        base_ip = resolved.split("/")[0] if netmask else resolved
+
+        if netmask:
+            prefix = self._mask_to_prefix(netmask)
+            return f"{base_ip}/{prefix}"
+        return base_ip
+
+    def _mask_to_prefix(self, mask: str) -> str:
+        """Переводит 255.255.255.0 в '24'; при ошибке возвращает саму маску."""
+        mask = mask.strip()
+        if mask.isdigit():
+            return mask
+        try:
+            return str(ipaddress.IPv4Network(f"0.0.0.0/{mask}", strict=False).prefixlen)
+        except ValueError:
+            return mask
+
+    def get_details(self, line_num: int):
+        if not (1 <= line_num <= len(self.lines)):
+            return {"forms": {"pre_snat": "—", "post_snat": "—", "pre_dnat": "—", "post_dnat": "—"}}
+
+        line_str = self.lines[line_num - 1].strip()
+        block_lower = line_str.lower()
+
+        # Сбрасываем по умолчанию в "—"
+        src_orig, src_trans = "—", "—"
+        dst_orig, dst_trans = "—", "—"
+
+        # --- РАЗБОР СТАТИЧЕСКОГО NAT / PORT FORWARDING (static) ---
+        # --- РАЗБОР СТАТИЧЕСКОГО NAT / PORT FORWARDING (static) ---
+        if line_str.startswith("static"):
+            parts = line_str.split()
+            target_if = self._get_target_interface(line_str)
+
+            # Очищаем строку от хвостовых лимитов соединений: "tcp 256 128" или "udp 256"
+            cleaned_line = re.sub(r'\s+(?:tcp|udp)\s+\d+(?:\s+\d+)?\s*$', '', line_str, flags=re.IGNORECASE).strip()
+            c_parts = cleaned_line.split()
+            c_lower = cleaned_line.lower()
+
+            # Протокол PAT в static идет сразу после (if1,if2): static (if1,if2) tcp <map_ip> <map_port> <real_ip> <real_port> ...
+            is_pat = len(c_parts) >= 7 and c_parts[2].lower() in ("tcp", "udp")
+
+            netmask = None
+            if "netmask" in c_lower:
+                try:
+                    nm_idx = [p.lower() for p in c_parts].index("netmask")
+                    if nm_idx + 1 < len(c_parts):
+                        netmask = c_parts[nm_idx + 1]
+                except ValueError:
+                    pass
+                if is_pat:
+                    proto = c_parts[2].lower()
+                    mapped_ip_raw = c_parts[3]
+                    mapped_port = c_parts[4]
+                    real_ip_raw = c_parts[5]
+                    real_port = c_parts[6]
+
+                    map_host = self._apply_netmask_if_present(mapped_ip_raw, netmask, target_if)
+                    real_host = self._apply_netmask_if_present(real_ip_raw, netmask, target_if)
+
+                    src_orig = "any"
+                    src_trans = "—"
+
+                    dst_orig = f"{map_host}:{proto}/{mapped_port}" if mapped_port != "any" else map_host
+                    dst_trans = f"{real_host}:{proto}/{real_port}" if real_port != "any" else real_host
+                else:
+                    # Статический NAT без портов: static (if1,if2) <mapped_ip> <real_ip> [netmask <mask>]
+                    ip_candidates = []
+                    skip_next = False
+                    for p in c_parts[2:]:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        p_low = p.lower()
+                        if p_low == "netmask":
+                            skip_next = True
+                            continue
+                        if p_low in ("interface", "any"):
+                            ip_candidates.append(p)
+                            continue
+                        clean_p = p.strip("(),")
+                        if re.match(r'^\d{1,3}(\.\d{1,3}){3}$', clean_p) or clean_p.lower() in self.name_mappings:
+                            ip_candidates.append(clean_p)
+
+                    if len(ip_candidates) >= 2:
+                        mapped_ip_raw = ip_candidates[0]
+                        real_ip_raw = ip_candidates[1]
+
+                        # src_orig = self._apply_netmask_if_present(real_ip_raw, netmask, target_if)
+                        # src_trans = self._apply_netmask_if_present(mapped_ip_raw, netmask, target_if)
+                        # dst_orig = "—"
+                        # dst_trans = "—"
+
+                    def _format_static_addr(token: str, mask_str: str) -> str:
+                        if token.lower() == "interface":
+                            return f"interface {target_if}"
+                        resolved = self._resolve_name_or_ip(token)
+                        if "/" in resolved:
+                            base_ip = resolved.split("/")[0]
+                            mask_to_use = mask_str if mask_str != "255.255.255.255" else "255.255.255.255"
+                        else:
+                            base_ip = resolved
+                            mask_to_use = mask_str
+                        try:
+                            return str(ipaddress.ip_network(f"{base_ip}/{mask_to_use}", strict=False))
+                        except ValueError:
+                            return base_ip
+
+                    src_orig = _format_static_addr(real_ip_raw, netmask)
+                    src_trans = _format_static_addr(mapped_ip_raw, netmask)
+                    dst_orig = "—"
+                    dst_trans = "—"
+
+        elif line_str.startswith("nat"):
+            parts = line_str.split()
+            match_id = re.search(r'\([^\)]+\)\s+(\d+)', line_str)
+            nat_id = match_id.group(1) if match_id else None
+
+            if "access-list" in block_lower:
+                acl_name = parts[-1] if len(parts) > 0 else "unknown_acl"
+                found_rules = self._get_acl_entries(acl_name)
+                if found_rules:
+                    src_orig = "\n".join(found_rules)
+                else:
+                    src_orig = f"ACL: {acl_name}"
+            else:
+                if len(parts) >= 5:
+                    ip_addr = parts[3]
+                    netmask = parts[4]
+                    try:
+                        net = ipaddress.ip_network(f"{ip_addr}/{netmask}", strict=False)
+                        src_orig = str(net)
+                    except ValueError:
+                        src_orig = f"{ip_addr} {netmask}"
+
+            if nat_id and nat_id in self.global_pools:
+                src_trans = "\n".join(self.global_pools[nat_id])
+            else:
+                src_trans = f"Dynamic Pool (ID: {nat_id})" if nat_id else "Dynamic Pool"
+
+            # Для динамического SNAT дестинация не меняется
+            dst_orig = "—"
+            dst_trans = "—"
+
+
+        def format_block(val):
+            if not val:
+                return "—"
+            clean_lines = [str(x).strip() for x in str(val).splitlines() if str(x).strip()]
+            return "\n".join(clean_lines) if clean_lines else "—"
+
+        final_pre_snat = format_block(src_orig)
+        final_post_snat = format_block(src_trans)
+
+        # Если одно из значений "any", а другое "—", или если они одинаковые — приводим к единому значению
+        if {final_pre_snat, final_post_snat} == {"any", "—"}:
+            final_pre_snat = "any"
+            final_post_snat = "any"
+        elif final_pre_snat == final_post_snat:
+            final_post_snat = final_pre_snat
+
+        final_pre_dnat = format_block(dst_orig)
+        final_post_dnat = format_block(dst_trans)
+
+        if {final_pre_dnat, final_post_dnat} == {"any", "—"}:
+            final_pre_dnat = "any"
+            final_post_dnat = "any"
+        elif final_pre_dnat == final_post_dnat:
+            final_post_dnat = final_pre_dnat
+
+        return {
+            "forms": {
+                "pre_snat": final_pre_snat,
+                "post_snat": final_post_snat,
+                "pre_dnat": final_pre_dnat,
+                "post_dnat": final_post_dnat
             }
         }

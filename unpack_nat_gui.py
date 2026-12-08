@@ -8,7 +8,7 @@ from unpack_nat_core import get_object_group
 from fastapi.responses import FileResponse
 # from unpack_nat_core import detect_vendor as dv
 BASE_DIR = DATA_DIR + "/config_files_clear"
-from unpack_nat_parser import Detail_FXOS_Parser, Detail_ASA_Parser,Detail_IOS_XE_Parser,Detail_IOS_Parser, Detail_FortiOS_Parser,Detail_Huawei_Parser,Detail_Juniper_Parser
+from unpack_nat_parser import (Detail_FXOS_Parser, Detail_ASA_Parser,Detail_IOS_XE_Parser,Detail_IOS_Parser, Detail_FortiOS_Parser,Detail_Huawei_Parser,Detail_Juniper_Parser,Detail_Eltex_Parser,Detail_PIX_Parser)
 
 
 class NatSearchRequest(BaseModel):
@@ -22,10 +22,14 @@ router = APIRouter(prefix="/api/nat", tags=["NAT Viewer"])
 parser_table={
     "FortiOS":Detail_FortiOS_Parser,
     "Cisco IOS":Detail_IOS_Parser,
+    "Cisco IOS XE":Detail_IOS_XE_Parser,
     "Cisco ASA":Detail_ASA_Parser,
     "Cisco FXOS":Detail_FXOS_Parser,
     "Huawei VRP": Detail_Huawei_Parser,
     "Juniper Junos": Detail_Juniper_Parser,
+    "Eltex": Detail_Eltex_Parser,
+    "Eltex ESR": Detail_Eltex_Parser,
+    "Cisco PIX":Detail_PIX_Parser,
 
 }
 
@@ -131,7 +135,11 @@ async def get_nat_rule_detail(
     #     # FortiOS / FortiGate
     #     parser = parser_table.get()(config_text)
     #     return parser.get_details(line_num)
-    parser = parser_table.get(vendor)(config_text)
+    try:
+        parser = parser_table.get(vendor)(config_text)
+    except: parser = None
+    if not parser:
+        raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")
+
     return parser.get_details(line_num)
 
-    raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")
