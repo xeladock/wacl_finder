@@ -785,6 +785,8 @@ class CiscoFXOS_NAT_Parser:
             match = nat_pat.match(raw)
             if not match:
                 continue
+            if re.search(r'\binactive\b', raw, re.IGNORECASE):
+                continue
 
             real_iface = match.group(1).strip()
             mapped_iface = match.group(2).strip()
@@ -1026,15 +1028,21 @@ class Fortigate_NAT_Parser:
                     if line.startswith("edit"):
                         block_lines = [line]
                         is_disabled = False
+                        has_nat_disabled = False
 
                         j = i + 1
                         while j < n:
                             sub_line = self.lines[j].strip()
                             if sub_line == "next" or sub_line.startswith("edit") or sub_line.startswith("end"):
                                 break
+                            # if sub_line.startswith("set status disable"):
+                            #     is_disabled = True
+
 
                             if sub_line.startswith("set status disable"):
                                 is_disabled = True
+                            if sub_line.startswith("set nat disable"):
+                                has_nat_disabled = True
 
                             if "set uuid" in sub_line.lower():
                                 j += 1
@@ -1042,8 +1050,8 @@ class Fortigate_NAT_Parser:
 
                             block_lines.append(sub_line)
                             j += 1
-
-                        if not is_disabled and len(block_lines) > 1:
+                        if not is_disabled and not has_nat_disabled and len(block_lines) > 1:
+                        # if not is_disabled and len(block_lines) > 1:
                             block_text = "\n".join(block_lines)
 
                             if section_type_base == "vip":
@@ -2880,7 +2888,9 @@ class Detail_FortiOS_Parser:
                     sub = self.lines[i].strip()
                     if sub == "end":
                         break
-                    if sub.startswith("edit ") and clean_name in sub:
+                    edit_name = sub[5:].strip().strip('"\'')
+                    if edit_name == clean_name:
+                    # if sub.startswith("edit ") and clean_name in sub:
                         subnet_val = ""
                         j = i + 1
                         while j < n:
@@ -3168,7 +3178,99 @@ class Detail_FortiOS_Parser:
                     src_trans = f"{pool_range}"
                 else:
                     src_trans = "Interface IP (PAT)"
+                    # 2. Обработка Firewall Policy с SNAT (Pool / PAT / Interface NAT)
+            elif (
+                            "srcaddr" in params
+                            or "dstaddr" in params
+                            or "nat-ippool" in params
+                            or "poolname" in params
+                            or "orig-addr" in params
+                            or "src-addr" in params
+                    ):
+                    services = []
+                    for l in target_edit["lines"]:
+                        if l.startswith("set service "):
+                            found_svcs = re.findall(r'"([^"]+)"', l)
+                            if not found_svcs:
+                                found_svcs = l.split()[2:]
+                            services.extend(found_svcs)
 
+                    resolved_ports = []
+                    for svc in services:
+                        for p in self._find_service_ports(svc):
+                            if p not in resolved_ports:
+                                resolved_ports.append(p)
+
+                    port_suffix = f" : {', '.join(resolved_ports)}" if resolved_ports else ""
+
+                    orig_addrs = []
+                    for l in target_edit["lines"]:
+                        if l.startswith(("set srcaddr", "set orig-addr", "set src-addr")):
+                            found_addrs = re.findall(r'"([^"]+)"', l)
+                            if not found_addrs:
+                                found_addrs = l.split()[2:]
+                            orig_addrs.extend(found_addrs)
+
+                    resolved_orig = []
+                    for addr in orig_addrs:
+                        resolved_orig.extend(self._find_address_subnet(addr))
+
+                    unique_orig = []
+                    for o in resolved_orig:
+                        if o not in unique_orig:
+                            unique_orig.append(o)
+
+                    base_src_orig = unique_orig if unique_orig else [
+                        params.get("srcaddr") or params.get("orig-addr") or "—"]
+                    src_orig = "\n".join(
+                        f"{item}{port_suffix}" if item != "—" else item
+                        for item in base_src_orig
+                    )
+
+                    dst_addrs = []
+                    for l in target_edit["lines"]:
+                        if l.startswith(("set dstaddr", "set dst-addr")):
+                            found_daddrs = re.findall(r'"([^"]+)"', l)
+                            if not found_daddrs:
+                                found_daddrs = l.split()[2:]
+                            dst_addrs.extend(found_daddrs)
+
+                    if not dst_addrs:
+                        dst_addrs = ["all"]
+
+                    resolved_dst = []
+                    for d in dst_addrs:
+                        resolved_dst.extend(self._find_address_subnet(d))
+
+                    unique_dst = []
+                    for d in resolved_dst:
+                        if d not in unique_dst:
+                            unique_dst.append(d)
+
+                    base_dst = unique_dst if unique_dst else ["all"]
+                    dst_formatted = "\n".join(f"{item}{port_suffix}" for item in base_dst)
+
+                    dst_orig = dst_formatted
+                    dst_trans = dst_formatted
+
+                    nat_pool = params.get("poolname") or params.get("nat-ippool") or ""
+                    nat_enabled = str(params.get("nat", "")).lower() == "enable"
+                    if nat_pool:
+                        src_trans = self._find_ippool_range(nat_pool)
+                    elif nat_enabled:
+                        dst_intf = params.get("dstintf", "")
+                        src_trans = f"Interface IP ( Dynamic PAT) [{dst_intf}]" if dst_intf else "Interface IP (PAT)"
+                    else:
+                        src_trans = src_orig
+                    # if nat_pool:
+                    #     pool_range = self._find_ippool_range(nat_pool)
+                    #     src_trans = f"{pool_range}{port_suffix}"
+                    # elif nat_enabled:
+                    #     dst_intf = params.get("dstintf", "")
+                    #     base_pat = f"Interface IP (PAT) [{dst_intf}]" if dst_intf else "Interface IP (PAT)"
+                    #     src_trans = f"{base_pat}{port_suffix}"
+                    # else:
+                    #     src_trans = src_orig
         def format_block(val):
             if not val:
                 return "—"

@@ -1631,6 +1631,7 @@ class HuaweiParser4:
         self.acl_headers = {}
         self.firewall_rules = []  # Новый стиль (Firewall)
         self.address_sets = {}
+        self.ip_pools = {}
         self.parse()
 
     def _parse_address_set(self, start_idx):
@@ -1680,6 +1681,35 @@ class HuaweiParser4:
 
         return i
 
+    def _parse_ip_pool(self, start_idx):
+        header = self.config_lines[start_idx].strip()
+        parts = header.split()
+        if len(parts) < 3:
+            return start_idx + 1
+
+        pool_name = parts[2]
+        entries = []
+
+        i = start_idx + 1
+        while i < len(self.config_lines):
+            line = self.config_lines[i].strip()
+            if not line or line.startswith((
+                    "acl ", "rule name ", "security-policy",
+                    "auth-policy", "traffic-policy", "ip address-set", "#"
+            )):
+                break
+
+            if line.startswith("ip address "):
+                ip_parts = line.split()
+                if len(ip_parts) >= 3:
+                    ip_str = ip_parts[2]
+                    wc_str = ip_parts[3] if len(ip_parts) >= 4 else "0.0.0.0"
+                    entries.append(self._wildcard_to_network_or_range(ip_str, wc_str))
+
+            i += 1
+        self.ip_pools.setdefault(pool_name, []).extend(entries)
+        # self.ip_pools[pool_name] = entries
+        return i
     def parse(self):
         current_acl = None
         current_header = None
@@ -1692,6 +1722,7 @@ class HuaweiParser4:
                 continue
 
             # === Старый стиль: ACL для коммутаторов ===
+
             if line.startswith(("acl number", "acl name")):
                 if line.startswith("acl number"):
                     parts = line.split()
@@ -1710,7 +1741,11 @@ class HuaweiParser4:
                 i += 1
                 continue
 
-            # === Новый стиль: Firewall rules ===
+            if line.startswith("acl ip-pool "):
+                i = self._parse_ip_pool(i)
+                continue
+
+                # === Новый стиль: Firewall rules ===
             if line.startswith("rule name "):
                 rule_name = line[10:].strip()
                 i = self._parse_firewall_rule(i + 1, rule_name)
@@ -1720,7 +1755,7 @@ class HuaweiParser4:
                 i = self._parse_address_set(i + 1)
                 continue
 
-            # === Старый стиль правил внутри ACL ===
+                # === Старый стиль правил внутри ACL ===
             if current_acl and line.startswith("rule"):
                 if "description" in line.lower():
                     i += 1
@@ -1736,6 +1771,8 @@ class HuaweiParser4:
                 continue
 
             i += 1
+
+
 
     def _parse_firewall_rule(self, start_idx, rule_name):
         rule = {
@@ -1816,12 +1853,34 @@ class HuaweiParser4:
         if "source" in parts:
             i = parts.index("source")
             src_spec = self._parse_addr_with_wildcard(parts, i + 1)
+        elif "source-pool" in parts:
+            i = parts.index("source-pool")
+            if i + 1 < len(parts):
+                src_spec = ("pool", parts[i + 1])
 
         if "destination" in parts:
             i = parts.index("destination")
             dst_spec = self._parse_addr_with_wildcard(parts, i + 1)
+        elif "destination-pool" in parts:
+            i = parts.index("destination-pool")
+            if i + 1 < len(parts):
+                dst_spec = ("pool", parts[i + 1])
 
         return [(src_spec, dst_spec)]
+    # def _parse_rule2(self, line):
+    #     parts = line.split()
+    #     src_spec = "any"
+    #     dst_spec = "any"
+    #
+    #     if "source" in parts:
+    #         i = parts.index("source")
+    #         src_spec = self._parse_addr_with_wildcard(parts, i + 1)
+    #
+    #     if "destination" in parts:
+    #         i = parts.index("destination")
+    #         dst_spec = self._parse_addr_with_wildcard(parts, i + 1)
+    #
+    #     return [(src_spec, dst_spec)]
 
     def _parse_addr_with_wildcard(self, parts, idx):
         if idx >= len(parts):
@@ -1889,17 +1948,43 @@ class HuaweiParser4:
         return f"{text}/32"
 
     def _resolve_spec(self, spec):
-        """Разворачивает address-set в плоский список спецификаций."""
-        if not spec or spec in ("any", "any4", "all", "0.0.0.0/0"):
+        """Разворачивает address-set и ip-pool в плоский список спецификаций."""
+        ANY_VARIANTS = ("any", "any4", "all", "0.0.0.0/0")
+        if not spec or spec in ANY_VARIANTS:
             return ["any"]
+
+        if isinstance(spec, tuple) and len(spec) == 2 and spec[0] == "pool":
+            pool_name = spec[1]
+            if pool_name not in self.ip_pools:
+                return []
+            resolved = []
+            for item in self.ip_pools[pool_name]:
+                if item in ANY_VARIANTS:
+                    return ["any"]
+                resolved.extend(self._resolve_spec(item))
+            return resolved
+
         if spec in self.address_sets:
             resolved = []
             for item in self.address_sets[spec]:
-                if item in ("any", "any4", "all", "0.0.0.0/0"):
+                if item in ANY_VARIANTS:
                     return ["any"]
                 resolved.extend(self._resolve_spec(item))
             return resolved if resolved else ["any"]
+
         return [spec]
+    # def _resolve_spec(self, spec):
+    #     """Разворачивает address-set в плоский список спецификаций."""
+    #     if not spec or spec in ("any", "any4", "all", "0.0.0.0/0"):
+    #         return ["any"]
+    #     if spec in self.address_sets:
+    #         resolved = []
+    #         for item in self.address_sets[spec]:
+    #             if item in ("any", "any4", "all", "0.0.0.0/0"):
+    #                 return ["any"]
+    #             resolved.extend(self._resolve_spec(item))
+    #         return resolved if resolved else ["any"]
+    #     return [spec]
 
     def _spec_intersects(self, spec_search, spec_rule, strict_mode, ignore_any=False, mask_limit=None):
         ANY_VARIANTS = ("any", "any4", "all", "0.0.0.0/0")

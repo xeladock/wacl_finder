@@ -4297,6 +4297,8 @@ class HuaweiVRPParserSVC:
         self.lines = config_text.splitlines()
         self.all_address_sets = self.parse_all_address_sets()
         self.all_service_sets = self.parse_all_service_sets()
+        self.all_ip_pools = self.parse_all_ip_pools()
+        self.all_port_pools = self.parse_all_port_pools()
 
     def parse_all_address_sets(self):
         """Парсим все ip address-set type object/group"""
@@ -4333,6 +4335,128 @@ class HuaweiVRPParserSVC:
             i += 1
         return address_sets
 
+    def _wildcard_to_objects(self, line_text: str, ip_str: str, wc_str: str):
+        """Преобразует IP + wildcard в словарь формата host/network или range для check_ip."""
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if wc_str.count(".") == 3:
+                w = int(ipaddress.ip_address(wc_str))
+            else:
+                w = int(wc_str)
+                if not (0 <= w <= 0xFFFFFFFF):
+                    raise ValueError
+        except ValueError:
+            return None
+
+        if w == 0:
+            net = ipaddress.ip_network(f"{ip_obj}/32", strict=False)
+            return {"text": line_text, "type": "host", "network": net}
+
+        # Если wildcard — обратная маска непрерывного префикса (например, 0.0.0.255 -> /24)
+        if (w & (w + 1)) == 0:
+            prefix = 32 - bin(w).count("1")
+            try:
+                net = ipaddress.ip_network((str(ip_obj), prefix), strict=True)
+                return {
+                    "text": line_text,
+                    "type": "network" if prefix < 32 else "host",
+                    "network": net,
+                }
+            except ValueError:
+                pass
+
+        ip_int = int(ip_obj)
+        start = ipaddress.ip_address((ip_int & (~w & 0xFFFFFFFF)) & 0xFFFFFFFF)
+        end = ipaddress.ip_address((ip_int | w) & 0xFFFFFFFF)
+        return {"text": line_text, "type": "range", "start": start, "end": end}
+
+    def parse_all_ip_pools(self):
+        """Парсит блоки: acl ip-pool <name> -> ip address <ip> <wildcard>"""
+        pools = {}
+        i = 0
+        while i < len(self.lines):
+            line = self.lines[i].strip()
+            if line.startswith("acl ip-pool "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    pool_name = parts[2]
+                    entries = []
+                    i += 1
+                    while i < len(self.lines):
+                        curr = self.lines[i].strip()
+                        if (
+                                not curr
+                                or curr == "#"
+                                or curr.startswith((
+                                "acl ",
+                                "ip address-set ",
+                                "ip service-set ",
+                                "port-pool ",
+                                "ip port-pool ",
+                                "rule name ",
+                                "security-policy",
+                        ))
+                        ):
+                            break
+                        if curr.startswith("ip address "):
+                            ip_parts = curr.split()
+                            if len(ip_parts) >= 3:
+                                ip_str = ip_parts[2]
+                                wc_str = ip_parts[3] if len(ip_parts) >= 4 else "0.0.0.0"
+                                parsed = self._wildcard_to_objects(curr, ip_str, wc_str)
+                                if parsed:
+                                    entries.append(parsed)
+                        i += 1
+                    pools.setdefault(pool_name, []).extend(entries)
+                    continue
+            i += 1
+        return pools
+
+    def parse_all_port_pools(self):
+        """Парсит блоки: acl port-pool <name>, port-pool <name>, ip port-pool <name>."""
+        pools = {}
+        i = 0
+        while i < len(self.lines):
+            line = self.lines[i].strip()
+            if line.startswith(("acl port-pool ", "port-pool ", "ip port-pool ")):
+                parts = line.split()
+                if line.startswith(("acl port-pool ", "ip port-pool ")) and len(parts) >= 3:
+                    pool_name = parts[2]
+                elif line.startswith("port-pool ") and len(parts) >= 2:
+                    pool_name = parts[1]
+                else:
+                    pool_name = None
+
+                if pool_name:
+                    entries = []
+                    i += 1
+                    while i < len(self.lines):
+                        curr = self.lines[i].strip()
+                        if (
+                                not curr
+                                or curr == "#"
+                                or curr.startswith((
+                                "acl ",
+                                "ip address-set ",
+                                "ip service-set ",
+                                "port-pool ",
+                                "ip port-pool ",
+                                "rule name ",
+                                "security-policy",
+                        ))
+                        ):
+                            break
+                        if curr.startswith(("eq ", "range ", "port ")):
+                            entries.append({
+                                "text": curr,
+                                "type": "port_pool_entry",
+                                "pool": pool_name,
+                            })
+                        i += 1
+                    pools.setdefault(pool_name, []).extend(entries)
+                    continue
+            i += 1
+        return pools
     def parse_all_service_sets(self):
         """Парсим все ip service-set type object/group"""
         service_sets = {}
@@ -4507,8 +4631,7 @@ class HuaweiVRPParserSVC:
         return result
 
     def get_object_group(self, group_name):
-        """Возвращает содержимое группы (адресной или сервисной)"""
-        # 1. Сначала ищем среди address-set
+        """Возвращает содержимое группы (address-set, ip-pool, service-set, port-pool)"""
         if group_name in self.all_address_sets:
             addr_set = self.all_address_sets[group_name]
             if addr_set["type"] == "object":
@@ -4519,9 +4642,14 @@ class HuaweiVRPParserSVC:
                 ]
             return self._resolve_address_set(group_name)
 
-        # 2. Если не нашли, ищем среди service-set
+        if group_name in self.all_ip_pools:
+            return self.all_ip_pools[group_name]
+
         if group_name in self.all_service_sets:
             return self._resolve_service_set(group_name)
+
+        if group_name in self.all_port_pools:
+            return self.all_port_pools[group_name]
 
         return [
             {
@@ -4530,6 +4658,30 @@ class HuaweiVRPParserSVC:
                 "name": group_name,
             }
         ]
+    # def get_object_group(self, group_name):
+    #     """Возвращает содержимое группы (адресной или сервисной)"""
+    #     # 1. Сначала ищем среди address-set
+    #     if group_name in self.all_address_sets:
+    #         addr_set = self.all_address_sets[group_name]
+    #         if addr_set["type"] == "object":
+    #             return [
+    #                 self._parse_member(m)
+    #                 for m in addr_set.get("members", [])
+    #                 if self._parse_member(m)
+    #             ]
+    #         return self._resolve_address_set(group_name)
+    #
+    #     # 2. Если не нашли, ищем среди service-set
+    #     if group_name in self.all_service_sets:
+    #         return self._resolve_service_set(group_name)
+    #
+    #     return [
+    #         {
+    #             "text": f"service-set {group_name}",
+    #             "type": "service_object_ref",
+    #             "name": group_name,
+    #         }
+    #     ]
 
     def check_service(self, objects, target_query=None, target_proto=None, _parsed_targets=None):
         """Подсветка совпадений по сервисам и портам Huawei VRP"""
@@ -4616,9 +4768,30 @@ class HuaweiVRPParserSVC:
                         pass
 
                 line_ranges = []
-
+                if obj.get("type") == "port_pool_entry":
+                    tokens = clean_text.split()
+                    start_idx = 1 if tokens and tokens[0] in ("eq", "port", "range") else 0
+                    idx = start_idx
+                    while idx < len(tokens):
+                        if idx + 2 < len(tokens) and tokens[idx + 1] == "to":
+                            sp = self._resolve_port(tokens[idx])
+                            ep = self._resolve_port(tokens[idx + 2])
+                            if sp is not None and ep is not None:
+                                line_ranges.append((sp, ep))
+                            idx += 3
+                        elif tokens[0] == "range" and idx + 1 < len(tokens):
+                            sp = self._resolve_port(tokens[idx])
+                            ep = self._resolve_port(tokens[idx + 1])
+                            if sp is not None and ep is not None:
+                                line_ranges.append((sp, ep))
+                            idx += 2
+                        else:
+                            p_num = self._resolve_port(tokens[idx])
+                            if p_num is not None:
+                                line_ranges.append((p_num, p_num))
+                            idx += 1
                 # 2.1 Явное указание destination-port
-                if "destination-port " in clean_text:
+                elif "destination-port " in clean_text:
                     try:
                         dest_part = clean_text.split("destination-port ")[1].strip()
                         tokens = dest_part.split()

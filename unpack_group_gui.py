@@ -12,7 +12,7 @@ router = APIRouter(prefix="/api/og", tags=["OG Viewer"])
 data_types = frozenset({
                 "service", "service_group_ref", "service_object",
                 "service_object_ref", "service_single",
-                "port", "port_range"
+                "port", "port_range", "port_pool_entry"
             })
 
 port_types = frozenset({"tcp", "udp", "ip"})
