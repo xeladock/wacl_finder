@@ -17,7 +17,7 @@ function openHelp() {
         `width=${width},height=${height},left=${left},top=${top},resizable=yes,status=no,location=no,toolbar=no,menubar=no,scrollbars=no`
     );
 }
-let ogWindow = null;
+//let ogWindow = null;
 function openOgViewer() {
     // Рассчитываем координаты, чтобы окно открылось ровно по центру экрана
     const width = 680;
@@ -37,7 +37,7 @@ function openOgViewer() {
 
 
 
-    function openNbViewer() {
+function openNbViewer() {
         const width = 980;
         const height = 780;
         const left = (window.screen.width / 2) - (width / 2);
@@ -49,9 +49,9 @@ function openOgViewer() {
             uniqueWindowName,
             `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=no`
         );
-    }
+}
 
-    function openNatViewer() {
+function openNatViewer() {
         const width = 820;
         const height = 780;
         const left = (window.screen.width / 2) - (width / 2);
@@ -63,7 +63,7 @@ function openOgViewer() {
             uniqueWindowName,
             `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=no`
         );
-    }
+}
 
         function resetIPs() {
             const src = document.getElementById('source_ip');

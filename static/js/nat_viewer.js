@@ -1,3 +1,26 @@
+//console.log('Before resizeTo:', window.outerWidth, window.outerHeight);
+//
+//setTimeout(() => {
+//    console.log('After resizeTo:', window.outerWidth, window.outerHeight);
+//}, 100);
+//
+//window.addEventListener('load', () => {
+//    const isFirefox = /firefox/i.test(navigator.userAgent);
+//    if (!isFirefox) return;
+//
+//    const targetWidth = 820;
+//    const targetHeight = 780;
+//
+//    setTimeout(() => {
+//        try {
+//            window.resizeTo(targetWidth, targetHeight);
+//        } catch (e) {
+//            console.warn('resizeTo blocked:', e);
+//        }
+//    }, 50);
+//});
+
+
 const MIN_WIDTH = 600;
 const MIN_HEIGHT = 680;
 
@@ -7,7 +30,7 @@ window.addEventListener('resize', () => {
     if (window.outerWidth < MIN_WIDTH || window.outerHeight < MIN_HEIGHT) {
         const targetWidth = Math.max(window.outerWidth, MIN_WIDTH);
         const targetHeight = Math.max(window.outerHeight, MIN_HEIGHT);
-        window.resizeTo(targetWidth, targetHeight);
+//        window.resizeTo(targetWidth, targetHeight);
     }
 });
 
@@ -277,6 +300,6 @@ if (resultsContentEl) {
     });
 }
 
-const ruleIndex = link.getAttribute('data-rule-index'); // например, "10"
+//const ruleIndex = link.getAttribute('data-rule-index'); // например, "10"
 // Передаем index в параметрах URL
-const url = `/api/nat/nat_viewer_exp.html?device=${encodeURIComponent(deviceName)}&line=${lineNum}&index=${ruleIndex}`;
+//const url = `/api/nat/nat_viewer_exp.html?device=${encodeURIComponent(deviceName)}&line=${lineNum}&index=${ruleIndex}`;
