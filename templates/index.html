@@ -216,30 +216,18 @@
             <!-- Кнопка Поиск (по центру) -->
             <button onclick="handleSearchClick()" id="search-btn" class="btn btn-search">🔎 Поиск</button>
 
-        <div class="og-container">
-        <button onclick="openOgViewer()" class="og-viewer">
-                📦 OG Viewer
+        <div class="view-container">
+            <button type="button" id="view-btn" class="btn-view" onclick="toggleViewMenu(event)">
+                🧰 Tool Viewers <span class="arrow">▼</span>
             </button>
+            <div id="view-menu" class="view-menu">
+                <button type="button" class="view-item" onclick="openOgViewer()">📦 OG Viewer</button>
+                <button type="button" class="view-item" onclick="openNbViewer()">📜 NB Viewer</button>
+                <button type="button" class="view-item" onclick="openNatViewer()">🔀 NAT Viewer</button>
+                <button type="button" class="view-item" onclick="openLbViewer()">⚖️ LB Viewer</button>
+            </div>
         </div>
-            <!-- кнопка netbox -->
-        <div class="nb-container">
-                <button onclick="openNbViewer()" class="nb-viewer">
-                    📜 NB Viewer
-                </button>
-            </div>
-            <div class="nat-container">
-                <button onclick="openNatViewer()" class="nat-viewer">
-                    🔀 NAT Viewer
-                </button>
-            </div>
 
-
-            <!-- Кнопка Скачать (вырвем из потока и прижмем вправо) -->
-<!--          <div class="download-container">-->
-<!--                <button onclick="downloadResult()" id="save-btn" class="btn-download">-->
-<!--                    💾 Сохранить в файл-->
-<!--                </button>-->
-<!--            </div>-->
 
             <div class="download-container">
                 <button id="save-btn" class="btn-download" onclick="toggleDownloadMenu(event)">

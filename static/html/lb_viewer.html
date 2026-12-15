@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LB Viewer</title>
+    <!-- Подключаем базовые стили и специфичные стили LB Viewer -->
+    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/lb_viewer.css">
+</head>
+<body class="lb-page-body">
+
+    <div class="lb-main-card">
+        <!-- Кнопка справки -->
+        <div class="lb-help-container">
+            <button onclick="openHelp()" class="lb-btn-help" title="Справка">?</button>
+        </div>
+
+        <h2>⚖️ LB Viewer</h2>
+
+        <!-- Форма ввода параметров -->
+        <div class="lb-form">
+            <!-- Строка: Устройство -->
+            <div class="lb-field-row">
+                <label class="lb-label">Устройство:</label>
+                <input type="text" id="lb-device" class="input-field lb-input" placeholder="Имя устройства..." maxlength="200">
+                <button onclick="clearField('lb-device')" class="btn-del">del</button>
+            </div>
+
+            <!-- Строка: LB-имя / IP / Порт -->
+            <div class="lb-field-row">
+                <label class="lb-label">IP / SVC / FQDN:</label>
+                <input type="text" id="lb-query" class="input-field lb-input" placeholder="IP, IP, port или домен..." maxlength="120">
+                <button onclick="clearLBField('lb-query')" class="btn-del">del</button>
+            </div>
+
+            <!-- Кнопка Очистить всё -->
+            <div class="lb-field-row lb-clear-all-row">
+                <button onclick="clearAllLBFields()" class="btn-del-all">del all</button>
+            </div>
+        </div>
+
+        <!-- Кнопка Поиск и Кнопка Сохранить -->
+        <div class="lb-search-container">
+            <button onclick="performLBSearch()" class="btn-search lb-btn-search">🔎 Поиск</button>
+        </div>
+
+        <!-- Кнопка Сохранить (абсолютно позиционированная справа) -->
+        <div class="lb-save-container">
+            <button onclick="downloadResult()" id="lb-save-btn" class="lb-btn-save" title="Сохранить результат">💾</button>
+        </div>
+
+        <!-- Панель результатов: SLB и DLB блоки -->
+        <div class="lb-results-panel">
+            <div id="lb-results-content">
+                <p class="placeholder-text">Результаты поиска появятся здесь...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Подключаем скрипт логики -->
+    <script src="/static/js/lb_viewer.js"></script>
+</body>
+</html>

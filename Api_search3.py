@@ -90,9 +90,9 @@ def region(vv):
 def main(src_ip, dst_ip, allowed_prefixes=None, allowed_platforms=None, allowed_ues=None, strict_mode=False,ignore_src_any=False,
         ignore_dst_any=False, src_mask_limit=None, dst_mask_limit=None):
 
-    # print((allowed_ues))
-    # print((allowed_prefixes))
-    # print((allowed_platforms))
+    # print("allowed_ues is", (allowed_ues), type(allowed_ues))
+    # print("allowed_prefixes", (allowed_prefixes), type(allowed_prefixes))
+    # print("allowed_platforms",(allowed_platforms))
 
     search_text = (src_ip, dst_ip)
     dd = defaultdict(list)
@@ -100,7 +100,8 @@ def main(src_ip, dst_ip, allowed_prefixes=None, allowed_platforms=None, allowed_
     # prefix_to_region = {v: k for k, v in PREFIX_LABELS.items()}
     # print("begis any_boxes is: ", ignore_src_any, ignore_dst_any)
     for root, dirs, files in os.walk(output_dir):
-        # print("rdf", root, dirs, files)
+
+        # print("rdf", root, dirs)
         # parts = root.split(os.sep)[1:]
         parts = root.lstrip(os.sep).split(os.sep)
         # print("parts is:", parts)

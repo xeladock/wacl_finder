@@ -460,7 +460,7 @@ header h1 {
     border-radius: 8px;
     box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15);
     border: 1px solid #e2e8f0;
-    z-index: 9999;
+    z-index: 9999999;
     overflow: hidden;
     padding: 4px 0; /* Небольшие отступы сверху и снизу */
 }
@@ -766,4 +766,107 @@ position: absolute;
 
 .tooltip-box a:hover {
     color: #1d4ed8;
+}
+
+/*меню viewer*/
+
+.btn-view {
+    width: 160px !important;
+    min-width: 160px !important;
+    display: inline-block;
+    padding: 11px 24px;
+    font-size: 1.05rem;
+    background-color: #2563eb;
+    color: white;
+    border: none;
+    border-radius: 10px;
+    padding: 10px 10px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
+    outline: none;
+
+}
+
+.btn-view:hover {
+    background-color: #1d4ed8;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 16px rgba(37, 99, 235, 0.4);
+}
+
+/* Контейнер-родитель для правильного позиционирования */
+.view-container {
+    position: absolute;     /* Вырываем из потока */
+    right: 30px;             /* Сдвигаем в самый правый край */
+    top: -167px;               /* Центрируем по высоте */
+    transform: translateY(-50%); /* Идеальное выравнивание по высоте */
+    margin: 0;
+    padding: 0;
+    display: block;
+    z-index: 10005;
+}
+
+.view-container:hover .view-menu,
+.view-menu.show {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.view-item + .view-item {
+    margin-top: 1px;
+}
+
+/* Выпадающий блок */
+/* Контейнер выпадающего списка Team Viewers */
+.view-menu {
+    display: none;
+    position: absolute;
+    top: calc(100% + 6px);
+    margin-top: -4px;
+    right: 0;
+    min-width: 160px;
+    background-color: #f8fafc;       /* чуть прохладнее/техничнее чисто белого фона экспорта */
+    border-radius: 12px;
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.14);
+    border: 1px solid rgba(37, 99, 235, 0.18);
+    z-index: 10006;
+    padding: 8px;
+}
+
+.view-menu.show {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;                         /* явный просвет между каждым пунктом */
+}
+
+/* Каждый пункт — как отдельная мини-кнопка с полупрозрачной рамкой */
+.view-item {
+    width: 100%;
+    padding: 9px 12px;
+    border: 1px solid rgba(100, 116, 139, 0.22); /* полупрозрачная рамка вокруг пункта */
+    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.85);
+    color: #1e293b;
+    text-align: left;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+}
+
+.view-item:hover {
+    background-color: #eff6ff;
+    border-color: rgba(37, 99, 235, 0.45);
+    color: #1d4ed8;
+    transform: translateX(2px);      /* лёгкий отклик "кнопки инструмента" */
+}
+
+.view-item:active {
+    transform: translateX(0);
 }

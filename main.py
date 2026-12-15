@@ -16,6 +16,7 @@ from Api_search3 import main as parse_acl_main
 from unpack_group_gui import router as og_router
 from gui_fgpf_2 import router as nb_router
 from unpack_nat_gui import router as nat_router
+from unpack_lb_gui import router as lb_router
 
 
 
@@ -42,6 +43,7 @@ app = FastAPI(title="ACL Search Tool")
 app.include_router(og_router)
 app.include_router(nb_router)
 app.include_router(nat_router)
+app.include_router(lb_router)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
@@ -136,7 +138,7 @@ async def search(request: SearchRequest):
         # global allowed_regions
         try:
 
-            regions = ("Все",) if "Все" == request.regions[-1] else request.regions
+            regions = ("Все",) if "Все" == request.regions[-1] else tuple(request.regions)
             # print(regions)
             vendors = ("Все",) if "Все" == request.vendors[-1] else request.vendors
             # print("regions main is:", regions)
@@ -313,6 +315,12 @@ async def get_nat_viewer():
     if not is_data_valid():
         return HTMLResponse(content=get_error_html(), status_code=503)
     return FileResponse("static/html/nat_viewer.html")
+
+@app.get("/lb-viewer", response_class=HTMLResponse)
+async def get_nat_viewer():
+    if not is_data_valid():
+        return HTMLResponse(content=get_error_html(), status_code=503)
+    return FileResponse("static/html/lb_viewer.html")
 
 
 # main.py (или ваш файл с роутами FastAPI)

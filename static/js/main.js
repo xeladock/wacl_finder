@@ -64,6 +64,19 @@ function openOgViewer() {
             `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=no`
         );
     }
+    function openLbViewer() {
+        const width = 820;
+        const height = 780;
+        const left = (window.screen.width / 2) - (width / 2);
+        const top = (window.screen.height / 2) - (height / 2);
+        const uniqueWindowName = 'LBViewerWindow_' + Date.now();
+
+        window.open(
+            '/lb-viewer',
+            uniqueWindowName,
+            `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=no`
+        );
+    }
 
         function resetIPs() {
             const src = document.getElementById('source_ip');
@@ -235,6 +248,20 @@ function toggleDownloadMenu(event) {
 // Автоматическое закрытие меню при клике в любое другое место
 document.addEventListener('click', function(event) {
     const menu = document.getElementById('download-menu');
+    if (menu && menu.classList.contains('show')) {
+        menu.classList.remove('show');
+    }
+});
+
+function toggleViewMenu(event) {
+    event.stopPropagation(); // Предотвращаем мгновенное закрытие
+    const menu = document.getElementById('view-menu');
+    menu.classList.toggle('show');
+}
+
+// Автоматическое закрытие меню при клике в любое другое место
+document.addEventListener('click', function(event) {
+    const menu = document.getElementById('view-menu');
     if (menu && menu.classList.contains('show')) {
         menu.classList.remove('show');
     }
