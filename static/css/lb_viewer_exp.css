@@ -1,0 +1,107 @@
+/* Наследуем базовую геометрию карточки и скроллбаров из lb_viewer.css */
+@import url("/static/css/lb_viewer.css");
+
+.detail-lb-card {
+    gap: 12px;
+}
+
+.detail-lb-save-container {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    margin-top: -42px;
+    padding-right: 44px;
+    z-index: 20;
+}
+
+.detail-lb-save-container .lb-btn-save {
+    margin-top: 0;
+    margin-left: 0;
+}
+
+.detail-lb-results-panel {
+    flex: 1 1 auto !important;
+    height: 100%;
+    min-height: 0;
+    margin: 0 !important;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+}
+
+.detail-lb-content {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    font-family: monospace;
+    font-size: 0.95rem;
+    line-height: 1.5;
+    color: #1e293b;
+}
+
+.detail-lb-pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: monospace;
+    font-size: 0.95rem;
+}
+
+.detail-lb-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+}
+
+.detail-lb-box {
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.detail-lb-box-title {
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: #475569;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 6px;
+}
+
+.detail-lb-kv-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.detail-lb-kv-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 6px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+}
+
+.detail-lb-kv-key {
+    color: #64748b;
+    font-weight: 600;
+}
+
+.detail-lb-kv-val {
+    color: #0f172a;
+    font-weight: 600;
+    text-align: right;
+    word-break: break-word;
+}
+
+.detail-lb-off {
+    color: #dc2626;
+    font-weight: 700;
+}

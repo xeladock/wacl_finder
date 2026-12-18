@@ -102,7 +102,6 @@ async def get_nat_rule_detail(
         raise HTTPException(status_code=404, detail=f"Конфиг устройства {device} не найден")
 
     vendor = os.path.basename(os.path.dirname(file_path))
-    # vendor_lower = vendor.lower()
 
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -110,31 +109,6 @@ async def get_nat_rule_detail(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка чтения конфига: {str(e)}")
     print("vendor lower is", vendor)
-    # Чистое разделение по классам вендоров
-    # if "fxos" in vendor_lower:
-    #     parser = Detail_FXOS_Parser(config_text)
-    #     return parser.get_details(line_num)
-    #
-    # elif "asa" in vendor_lower:
-    #     # Аналогично вынесем в Detail_ASA_Parser следующим шагом
-    #     parser = Detail_ASA_Parser(config_text)  # пока временно через тот же класс или фоллбэк
-    #     return parser.get_details(line_num)
-    #
-    # elif "ios xe" in vendor_lower:
-    #     print("vendor is", vendor_lower)
-    #     parser = Detail_IOS_XE_Parser(config_text)
-    #     return parser.get_details(line_num)
-    #
-    # elif "ios" in vendor_lower:  # Чистый классический IOS (например, папка 'cisco_ios')
-    #     parser = Detail_IOS_Parser(config_text)
-    #     return parser.get_details(line_num)
-
-    # if "fortios" in vendor_lower:
-    #     print("forti class")
-    #     print("vendor is", vendor_lower)
-    #     # FortiOS / FortiGate
-    #     parser = parser_table.get()(config_text)
-    #     return parser.get_details(line_num)
     try:
         parser = parser_table.get(vendor)(config_text)
     except: parser = None

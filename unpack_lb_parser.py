@@ -1,10 +1,35 @@
 from __future__ import annotations
-
+import ipaddress
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+
+@dataclass
+class AlteonGslbMetric:
+    metric_id: str
+    gmetric: str | None = None
+    networks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AlteonGslbRule:
+    rule_id: str
+    dname: str = ""
+    rr: int = 2
+    enabled: bool = True
+    metrics: list[AlteonGslbMetric] = field(default_factory=list)
+    raw_lines: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AlteonGslbNetwork:
+    net_id: str
+    enabled: bool = True
+    reals: list[tuple[str, str | None]] = field(default_factory=list)
+    raw_lines: list[str] = field(default_factory=list)
 
 @dataclass
 class AlteonService:
@@ -54,13 +79,19 @@ class Alteon_LB_Parser:
     _RE_REAL = re.compile(r"^/c/slb/real\s+(\S+)\s*$")
     _RE_ANY_SECTION = re.compile(r"^/\S+")
     _RE_IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    _RE_GSLB_RULE_METRIC = re.compile(r"^/c/slb/gslb/rule\s+(\S+)/metric\s+(\S+)\s*$")
+    _RE_GSLB_RULE = re.compile(r"^/c/slb/gslb/rule\s+(\S+)\s*$")
+    _RE_GSLB_NET = re.compile(r"^/c/slb/gslb/network\s+(\S+)\s*$")
 
     def __init__(self, config_text: str = "", device_name: str = "") -> None:
+
         self.device_name = device_name
         self.virts: dict[str, AlteonVirt] = {}
         self.groups: dict[str, AlteonGroup] = {}
         self.reals: dict[str, AlteonReal] = {}
-
+        self.gslb_rules: dict[str, AlteonGslbRule] = {}
+        self.gslb_networks: dict[str, AlteonGslbNetwork] = {}
+        print("class")
         if config_text:
             self.parse(config_text)
 
@@ -95,12 +126,17 @@ class Alteon_LB_Parser:
         self.virts.clear()
         self.groups.clear()
         self.reals.clear()
+        self.gslb_rules.clear()
+        self.gslb_networks.clear()
 
         current_kind: str | None = None
         current_virt: AlteonVirt | None = None
         current_svc: AlteonService | None = None
         current_group: AlteonGroup | None = None
         current_real: AlteonReal | None = None
+        current_gslb_rule: AlteonGslbRule | None = None
+        current_gslb_metric: AlteonGslbMetric | None = None
+        current_gslb_net: AlteonGslbNetwork | None = None
 
         for raw_line in config_text.splitlines():
             stripped = raw_line.strip()
@@ -171,6 +207,33 @@ class Alteon_LB_Parser:
                     current_kind = "real"
                     current_real = real
                     continue
+                if m := self._RE_GSLB_RULE_METRIC.match(stripped):
+                    rule_id, metric_id = m.group(1), m.group(2)
+                    rule = self.gslb_rules.setdefault(rule_id, AlteonGslbRule(rule_id=rule_id))
+                    rule.raw_lines.append(raw_line)
+                    metric = AlteonGslbMetric(metric_id=metric_id)
+                    rule.metrics.append(metric)
+                    current_kind = "gslb_metric"
+                    current_gslb_rule = rule
+                    current_gslb_metric = metric
+                    continue
+
+                if m := self._RE_GSLB_RULE.match(stripped):
+                    rule_id = m.group(1)
+                    rule = self.gslb_rules.setdefault(rule_id, AlteonGslbRule(rule_id=rule_id))
+                    rule.raw_lines.append(raw_line)
+                    current_kind = "gslb_rule"
+                    current_gslb_rule = rule
+                    current_gslb_metric = None
+                    continue
+
+                if m := self._RE_GSLB_NET.match(stripped):
+                    net_id = m.group(1)
+                    net = self.gslb_networks.setdefault(net_id, AlteonGslbNetwork(net_id=net_id))
+                    net.raw_lines.append(raw_line)
+                    current_kind = "gslb_net"
+                    current_gslb_net = net
+                    continue
 
                 continue
 
@@ -224,7 +287,123 @@ class Alteon_LB_Parser:
                     ip = self._extract_ip(tokens)
                     if ip:
                         current_real.pip = ip
+            elif current_kind == "gslb_rule" and current_gslb_rule is not None:
+                current_gslb_rule.raw_lines.append(raw_line)
+                if cmd == "dis":
+                    current_gslb_rule.enabled = False
+                elif cmd == "ena":
+                    current_gslb_rule.enabled = True
+                elif cmd == "dname":
+                    m_dname = re.match(r'^dname\s+"([^"]+)"\s*$', stripped, flags=re.IGNORECASE) or re.match(
+                        r"^dname\s+(\S+)\s*$", stripped, flags=re.IGNORECASE
+                    )
+                    if m_dname:
+                        current_gslb_rule.dname = m_dname.group(1).strip()
+                elif cmd == "rr" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_gslb_rule.rr = int(tokens[1])
+            elif current_kind == "gslb_metric" and current_gslb_metric is not None:
+                if current_gslb_rule is not None:
+                    current_gslb_rule.raw_lines.append(raw_line)
+                if cmd == "gmetric" and len(tokens) >= 2:
+                    current_gslb_metric.gmetric = tokens[1]
+                elif cmd == "addnet" and len(tokens) >= 2 and tokens[1] not in current_gslb_metric.networks:
+                    current_gslb_metric.networks.append(tokens[1])
 
+            elif current_kind == "gslb_net" and current_gslb_net is not None:
+                current_gslb_net.raw_lines.append(raw_line)
+                if cmd == "dis":
+                    current_gslb_net.enabled = False
+                elif cmd == "ena":
+                    current_gslb_net.enabled = True
+                elif cmd == "addreal" and len(tokens) >= 2:
+                    rname = tokens[1]
+                    weight = tokens[2] if len(tokens) >= 3 else None
+                    current_gslb_net.reals.append((rname, weight))
+    def iter_active_gslb_bindings(self) -> Iterable[dict]:
+        """Возвращает активные правила GSLB, отсортированные по приоритету (weight)."""
+        for rule in self.gslb_rules.values():
+            if not rule.enabled or not rule.dname:
+                continue
+
+            targets: list[dict] = []
+            rip_list: list[str] = []
+            net_ids: list[str] = []
+            seen_reals: set[str] = set()
+
+            for metric in rule.metrics:
+                for net_id in metric.networks:
+                    if net_id not in net_ids:
+                        net_ids.append(net_id)
+                    net = self.gslb_networks.get(net_id)
+                    if not net or not net.enabled:
+                        continue
+
+                    for rname, weight in net.reals:
+                        key = f"{net_id}:{rname}"
+                        if key in seen_reals:
+                            continue
+                        seen_reals.add(key)
+
+                        real = self.reals.get(rname)
+                        rip = real.rip if real else None
+                        enabled = real.enabled if real else True
+                        weight_num = int(weight) if weight and weight.isdigit() else None
+
+                        if rip and rip not in rip_list:
+                            rip_list.append(rip)
+
+                        targets.append({
+                            "name": rname,
+                            "rip": rip,
+                            "weight": weight,
+                            "weight_num": weight_num,
+                            "network": net_id,
+                            "gmetric": metric.gmetric,
+                            "enabled": enabled,
+                        })
+
+            # for rule in list(self.gslb_rules.values())[:5]:
+            #     print(
+            #         "[GSLB DEBUG]",
+            #         "id=", rule.rule_id,
+            #         "ena=", rule.enabled,
+            #         "dname=", repr(rule.dname),
+            #         "rr=", rule.rr,
+            #         "metrics=", [(m.metric_id, m.gmetric, m.networks) for m in rule.metrics],
+            #         flush=True,
+            #     )
+
+            # Сортируем от самого приоритетного (меньшее значение weight) к менее приоритетному
+            targets.sort(
+                key=lambda item: (
+                    item["weight_num"] is None,
+                    item["weight_num"] if item["weight_num"] is not None else 10 ** 9,
+                    item["name"],
+                )
+            )
+
+            total_count = len(targets)
+            active_count = sum(1 for t in targets if t["enabled"])
+            dns_lookup_count = rule.rr * len(net_ids) if net_ids else rule.rr
+            # print("net ids is",dns_lookup_count)
+            yield {
+                "kind": "GSLB",
+                "device": self.device_name,
+                "vendor": "Radware Alteon",
+                "rule_id": rule.rule_id,
+                "dname": rule.dname,
+                "rr": rule.rr,
+                "dns_lookup": dns_lookup_count,
+                "active_reals_count": active_count,
+                "total_reals_count": total_count,
+                "networks": net_ids,
+                "targets": targets,
+                "rip_list": rip_list,
+            }
+        with_dname = [r for r in self.gslb_rules.values() if r.dname]
+        print("[GSLB DEBUG] rules with non-empty dname:", len(with_dname), flush=True)
+        for r in with_dname[:5]:
+            print("[GSLB DEBUG] dname rule:", r.rule_id, repr(r.dname), flush=True)
     def _build_record(
             self,
             virt: AlteonVirt,
@@ -320,3 +499,864 @@ class Alteon_LB_Parser:
             results.append(rec)
 
         return results
+
+
+
+#CITRIX
+
+@dataclass
+class CitrixServer:
+    name: str
+    rip: str | None = None
+    enabled: bool = True
+
+
+@dataclass
+class CitrixService:
+    name: str
+    server_name: str | None = None
+    rport: int | str | None = None
+    enabled: bool = True
+
+
+@dataclass
+class CitrixLbVserver:
+    full_name: str
+    protocol: str = "tcp"
+    vip: str | None = None
+    vport: int | str | None = None
+    enabled: bool = True
+    services: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CitrixSnip:
+    ip: str
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network
+
+@dataclass
+class CitrixGslbService:
+    name: str
+    server_name: str | None = None
+    public_ip: str | None = None
+    rport: int | str | None = None
+    enabled: bool = True
+
+
+@dataclass
+class CitrixGslbVserver:
+    name: str
+    protocol: str = "tcp"
+    domain_name: str | None = None
+    mir_enabled: bool = False
+    enabled: bool = True
+    # (service_name, order)
+    bindings: list[tuple[str, int | None]] = field(default_factory=list)
+
+class Citrix_LB_Parser:
+    """Парсер LB-конфигурации Citrix ADC / NetScaler."""
+
+    def __init__(self, config_text: str = "", device_name: str = "") -> None:
+        self.device_name = device_name
+        self.vservers: list[CitrixLbVserver] = []
+        self.services: dict[str, CitrixService] = {}
+        self.servers: dict[str, CitrixServer] = {}
+        self.snips: list[CitrixSnip] = []
+        self.gslb_vservers: dict[str, CitrixGslbVserver] = {}
+        self.gslb_services: dict[str, CitrixGslbService] = {}
+
+        if config_text:
+            self.parse(config_text)
+
+    @classmethod
+    def from_file(cls, file_path: str | Path, device_name: str = "") -> "Citrix_LB_Parser":
+        path = Path(file_path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        dev = device_name or path.stem
+        return cls(config_text=text, device_name=dev)
+
+    @staticmethod
+    def _get_flag_value(tokens: list[str], flag: str) -> str | None:
+        flag_low = flag.lower()
+        for i, tok in enumerate(tokens[:-1]):
+            if tok.lower() == flag_low:
+                return tokens[i + 1]
+        return None
+
+    @staticmethod
+    def _iter_commands(config_text: str) -> Iterable[list[str]]:
+        """Склеивает переносы строк с '-' в конце и безопасно разбивает токены."""
+        buf = ""
+        for raw_line in config_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("-"):
+                buf += line[:-1].rstrip() + " "
+                continue
+            full_cmd = (buf + " " + line).strip() if buf else line
+            buf = ""
+            try:
+                tokens = shlex.split(full_cmd, posix=True)
+            except ValueError:
+                tokens = full_cmd.split()
+            if tokens:
+                yield tokens
+
+    @staticmethod
+    def _extract_virt_name(full_name: str) -> str:
+        """Из 'time.corp.lv:443  TASK-6541' извлекает 'time.corp.lv'."""
+        head = re.split(r"\s{2,}|\s+TASK-", full_name.strip(), maxsplit=1)[0].strip()
+        if ":" in head:
+            host_part = head.split(":", 1)[0].strip()
+            if host_part:
+                return host_part
+        return head or full_name.strip()
+
+    @staticmethod
+    def _extract_group_name(full_name: str) -> str:
+        """Из 'time.corp.lv:443  TASK-6541' оставляет 'time.corp.lv:443'."""
+        return re.split(r"\s{2,}|\s+TASK-", full_name.strip(), maxsplit=1)[0].strip()
+
+    @staticmethod
+    def _has_disabled_state(tokens: list[str]) -> bool:
+        for i, tok in enumerate(tokens[:-1]):
+            if tok == "-state" and tokens[i + 1].upper() == "DISABLED":
+                return True
+        return False
+
+    def _find_snip_for_rip(self, rip: str | None) -> str | None:
+        if not rip:
+            return None
+        try:
+            ip_obj = ipaddress.ip_address(rip)
+        except ValueError:
+            return None
+
+        for snip in self.snips:
+            if ip_obj.version == snip.network.version and ip_obj in snip.network:
+                return snip.ip
+        return None
+
+    def parse(self, config_text: str) -> None:
+        self.vservers.clear()
+        self.services.clear()
+        self.servers.clear()
+        self.snips.clear()
+        self.gslb_vservers.clear()
+        self.gslb_services.clear()
+
+        vserver_by_name: dict[str, CitrixLbVserver] = {}
+
+        for tokens in self._iter_commands(config_text):
+            if len(tokens) < 3:
+                continue
+
+            # add ns ip <IP> <MASK> ...
+            if tokens[:3] == ["add", "ns", "ip"] and len(tokens) >= 5:
+                ip_str, mask_str = tokens[3], tokens[4]
+                try:
+                    net = ipaddress.ip_network(f"{ip_str}/{mask_str}", strict=False)
+                    self.snips.append(CitrixSnip(ip=ip_str, network=net))
+                except ValueError:
+                    pass
+
+            # add server "<name>" <IP> ...
+            elif tokens[:2] == ["add", "server"] and len(tokens) >= 4:
+                srv_name, rip = tokens[2], tokens[3]
+                enabled = not self._has_disabled_state(tokens)
+                self.servers[srv_name] = CitrixServer(
+                    name=srv_name,
+                    rip=rip,
+                    enabled=enabled,
+                )
+
+            # add service <svc_name> "<srv_name>" <PROTO> <PORT> ...
+            elif tokens[:2] == ["add", "service"] and len(tokens) >= 6:
+                svc_name, srv_name, _proto, port_raw = tokens[2], tokens[3], tokens[4], tokens[5]
+                rport: int | str = int(port_raw) if port_raw.isdigit() else port_raw
+                enabled = not self._has_disabled_state(tokens)
+                self.services[svc_name] = CitrixService(
+                    name=svc_name,
+                    server_name=srv_name,
+                    rport=rport,
+                    enabled=enabled,
+                )
+
+            # add lb vserver "<name>" <PROTO> <VIP> <VPORT> ...
+            elif tokens[:3] == ["add", "lb", "vserver"] and len(tokens) >= 6:
+                vs_name = tokens[3]
+                proto = tokens[4].lower()
+                vip = tokens[5]
+                vport_raw = tokens[6] if len(tokens) >= 7 else ""
+                vport: int | str | None = (
+                    int(vport_raw) if vport_raw.isdigit() else (vport_raw or None)
+                )
+                enabled = not self._has_disabled_state(tokens)
+
+                vs = CitrixLbVserver(
+                    full_name=vs_name,
+                    protocol=proto,
+                    vip=vip,
+                    vport=vport,
+                    enabled=enabled,
+                )
+                self.vservers.append(vs)
+                vserver_by_name[vs_name] = vs
+
+            # bind lb vserver "<vs_name>" <svc_name>
+            elif tokens[:3] == ["bind", "lb", "vserver"] and len(tokens) >= 5:
+                vs_name, svc_name = tokens[3], tokens[4]
+                if svc_name.startswith("-"):
+                    continue
+                vs = vserver_by_name.get(vs_name)
+                if vs is not None and svc_name not in vs.services:
+                    vs.services.append(svc_name)
+
+                # add gslb vserver <name> <PROTO> ...
+            elif tokens[:3] == ["add", "gslb", "vserver"] and len(tokens) >= 5:
+                    vs_name = tokens[3]
+                    proto = tokens[4].lower()
+                    enabled = not self._has_disabled_state(tokens)
+                    mir_val = self._get_flag_value(tokens, "-MIR")
+                    mir_enabled = bool(mir_val and mir_val.upper() == "ENABLED")
+
+                    self.gslb_vservers[vs_name] = CitrixGslbVserver(
+                        name=vs_name,
+                        protocol=proto,
+                        mir_enabled=mir_enabled,
+                        enabled=enabled,
+                    )
+
+                    # add gslb service <svc_name> <srv_name> <PROTO> <PORT> ...
+            elif tokens[:3] == ["add", "gslb", "service"] and len(tokens) >= 7:
+                    svc_name, srv_name, _proto, port_raw = tokens[3], tokens[4], tokens[5], tokens[6]
+                    rport: int | str = int(port_raw) if port_raw.isdigit() else port_raw
+                    public_ip = self._get_flag_value(tokens, "-publicIP")
+                    enabled = not self._has_disabled_state(tokens)
+
+                    self.gslb_services[svc_name] = CitrixGslbService(
+                        name=svc_name,
+                        server_name=srv_name,
+                        public_ip=public_ip,
+                        rport=rport,
+                        enabled=enabled,
+                    )
+
+                    # bind gslb vserver <vs_name> -serviceName <svc_name> [-order N] ...
+            # elif tokens[:3] == ["bind", "gslb", "vserver"] and len(tokens) >= 6:
+            #         vs_name = tokens[3]
+            #         svc_name = self._get_flag_value(tokens, "-serviceName")
+            #         if not svc_name:
+            #             continue
+            #         order_raw = self._get_flag_value(tokens, "-order")
+            #         order_val = int(order_raw) if order_raw and order_raw.isdigit() else None
+            #
+            #         vs = self.gslb_vservers.get(vs_name)
+            #         if vs is not None:
+            #             vs.bindings.append((svc_name, order_val))
+            elif tokens[:3] == ["bind", "gslb", "vserver"] and len(tokens) >= 5:
+                vs_name = tokens[3]
+                vs = self.gslb_vservers.get(vs_name)
+                if vs is None:
+                    continue
+
+                domain_val = self._get_flag_value(tokens, "-domainName")
+                if domain_val and not vs.domain_name:
+                    vs.domain_name = domain_val.strip('"')
+
+                svc_name = self._get_flag_value(tokens, "-serviceName")
+                if svc_name:
+                    order_raw = self._get_flag_value(tokens, "-order")
+                    order_val = int(order_raw) if order_raw and order_raw.isdigit() else None
+                    vs.bindings.append((svc_name, order_val))
+    def iter_active_bindings(self) -> Iterable[dict]:
+        for vs in self.vservers:
+            if not vs.enabled or not vs.vip:
+                continue
+
+            reals_data: list[dict] = []
+            rports: list[str] = []
+            active_count = 0
+            matched_snip: str | None = None
+
+            for svc_name in vs.services:
+                svc = self.services.get(svc_name)
+                if not svc:
+                    continue
+
+                if svc.rport is not None and str(svc.rport) != "":
+                    rp_str = str(svc.rport)
+                    if rp_str not in rports:
+                        rports.append(rp_str)
+
+                srv = self.servers.get(svc.server_name) if svc.server_name else None
+                rip = srv.rip if srv else None
+                is_enabled = (srv.enabled if srv else True) and svc.enabled
+
+                snip = self._find_snip_for_rip(rip)
+                if snip and not matched_snip:
+                    matched_snip = snip
+
+                if is_enabled:
+                    active_count += 1
+
+                reals_data.append({
+                    "name": svc.server_name or svc_name,
+                    "rip": rip,
+                    "snip": snip,
+                    "enabled": is_enabled,
+                })
+
+            total_count = len(reals_data)
+            rport_value = rports[0] if len(rports) == 1 else (", ".join(rports) if rports else None)
+
+            yield {
+                "device": self.device_name,
+                "vendor": "Citrix ADC",
+                "virt_name": self._extract_virt_name(vs.full_name),
+                "vip": vs.vip,
+                "vip_pip": matched_snip,
+                "vip_snip": matched_snip,
+                "vport": vs.vport,
+                "protocol": vs.protocol or "tcp",
+                "rport": rport_value,
+                "group": self._extract_group_name(vs.full_name),
+                "active_reals_count": active_count,
+                "total_reals_count": total_count,
+                "reals": reals_data,
+                "rip_list": [r["rip"] for r in reals_data if r["rip"]],
+                "pip_list": [matched_snip] if matched_snip else [],
+            }
+
+    def iter_active_gslb_bindings(self) -> Iterable[dict]:
+        print("gslb")
+
+        """Возвращает активные GSLB vserver Citrix ADC, отсортированные по -order."""
+        for vs in self.gslb_vservers.values():
+            if not vs.enabled:
+                continue
+            display_name = (
+                f"{vs.name} ({vs.domain_name})"
+                if vs.domain_name and vs.domain_name != vs.name
+                else vs.name
+            )
+
+            targets: list[dict] = []
+            rip_list: list[str] = []
+            orders: list[int] = []
+
+            for svc_name, order_val in vs.bindings:
+                svc = self.gslb_services.get(svc_name)
+                srv = self.servers.get(svc.server_name) if (svc and svc.server_name) else None
+
+                rip = (srv.rip if srv and srv.rip else None) or (svc.public_ip if svc else None)
+                enabled = (srv.enabled if srv else True) and (svc.enabled if svc else True)
+
+                if order_val is not None:
+                    orders.append(order_val)
+                if rip and rip not in rip_list:
+                    rip_list.append(rip)
+
+                targets.append({
+                    "name": (svc.server_name if svc and svc.server_name else svc_name),
+                    "rip": rip,
+                    "weight": str(order_val) if order_val is not None else None,
+                    "weight_num": order_val,
+                    "enabled": enabled,
+                })
+
+            targets.sort(
+                key=lambda item: (
+                    item["weight_num"] is None,
+                    item["weight_num"] if item["weight_num"] is not None else 10 ** 9,
+                    item["name"],
+                )
+            )
+
+            total_count = len(targets)
+            active_count = sum(1 for t in targets if t["enabled"])
+
+            if vs.mir_enabled:
+                dns_lookup = total_count
+            elif orders:
+                dns_lookup = max(orders)
+            else:
+                dns_lookup = total_count
+
+            yield {
+                "kind": "GSLB",
+                "device": self.device_name,
+                "vendor": "Citrix ADC",
+                "dname": display_name,
+                "raw_name": vs.name,
+                "domain_name": vs.domain_name,
+                "mir": vs.mir_enabled,
+                "dns_lookup": dns_lookup,
+                "active_reals_count": active_count,
+                "total_reals_count": total_count,
+                "targets": targets,
+                "rip_list": rip_list,
+            }
+
+    def search(
+        self,
+        *,
+        vip: str | None = None,
+        port: int | str | None = None,
+        rip: str | None = None,
+        pip: str | None = None,
+    ) -> list[dict]:
+        vip_q = vip.strip() if vip else None
+        rip_q = rip.strip() if rip else None
+        pip_q = pip.strip() if pip else None
+        port_q = str(port).strip() if port is not None and str(port).strip() != "" else None
+
+        results: list[dict] = []
+        for rec in self.iter_active_bindings():
+            if vip_q and rec["vip"] != vip_q:
+                continue
+            if port_q is not None and str(rec["vport"]) != port_q:
+                continue
+            if rip_q and rip_q not in rec["rip_list"]:
+                continue
+            if pip_q and pip_q not in rec["pip_list"]:
+                continue
+            results.append(rec)
+
+        return results
+
+# DETAIL ALTEON
+
+
+import re
+import shlex
+from dataclasses import dataclass, field
+
+
+@dataclass
+class AlteonHealthCheckDetail:
+    name: str
+    hc_type: str = ""
+    dport: int | str | None = None
+    interval: int = 5       # inter (default 5)
+    retries_fail: int = 4   # retry (default 4)
+    retries_restore: int = 2  # restr (default 2)
+    timeout: int = 5        # timeout (default 5)
+    path: str | None = None
+
+
+@dataclass
+class AlteonGroupDetail:
+    name: str
+    metric: str | None = None
+    health: str | None = None
+    backup: str | None = None
+    reals: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AlteonServiceDetail:
+    vport: int | str
+    protocol: str = ""
+    group: str | None = None
+    rport: int | str | None = None
+    ptmout: int | str | None = None
+    redirect: str | None = None
+    dbind: str | None = None
+    srvrcert: str | None = None
+    sslpol: str | None = None
+    httpmod: str | None = None
+    xforward: str | None = None
+
+
+@dataclass
+class AlteonVirtDetail:
+    name: str
+    vip: str | None = None
+    enabled: bool = True
+    services: list[AlteonServiceDetail] = field(default_factory=list)
+
+@dataclass
+class AlteonRealDetail:
+    name: str
+    rip: str | None = None
+    enabled: bool = True
+
+class Detail_lb_Alteon:
+    """Извлекает детальную информацию по LB-балансировкам из конфига Radware Alteon."""
+
+    _RE_VIRT = re.compile(r"^/c/slb/virt\s+(\S+)\s*$", re.I)
+    _RE_VIRT_SVC = re.compile(r"^/c/slb/virt\s+(\S+)/service\s+(\S+)(?:\s+(\S+))?\s*$", re.I)
+    _RE_GROUP = re.compile(r"^/c/slb/group\s+(\S+)\s*$", re.I)
+    _RE_HC = re.compile(r"^/c/slb/advhc/health\s+(\S+)(?:\s+(\S+))?\s*$", re.I)
+    _RE_HC_SUB = re.compile(r"^/c/slb/advhc/health\s+(\S+)(?:\s+(\S+))?/(\S+)\s*$", re.I)
+    _RE_ANY_SECTION = re.compile(r"^/\S+")
+    _RE_REAL = re.compile(r"^/c/slb/real\s+(\S+)\s*$", re.I)
+
+
+    def __init__(self, config_text: str = "") -> None:
+        self.virts: dict[str, AlteonVirtDetail] = {}
+        self.groups: dict[str, AlteonGroupDetail] = {}
+        self.healthchecks: dict[str, AlteonHealthCheckDetail] = {}
+        self.reals: dict[str, AlteonRealDetail] = {}
+        if config_text:
+            self.parse(config_text)
+
+    @staticmethod
+    def _split_tokens(line: str) -> list[str]:
+        try:
+            return shlex.split(line, posix=True)
+        except ValueError:
+            return line.split()
+
+    @staticmethod
+    def _to_int_or_str(val: str) -> int | str:
+        return int(val) if val.isdigit() else val
+
+    def _get_or_create_service(
+        self, virt: AlteonVirtDetail, vport_raw: str, proto: str
+    ) -> AlteonServiceDetail:
+        vport_val = self._to_int_or_str(vport_raw)
+        base_proto = proto.split("/", 1)[0].lower()
+        for svc in virt.services:
+            if str(svc.vport) == str(vport_val) and (
+                not base_proto or not svc.protocol or svc.protocol.lower() == base_proto
+            ):
+                return svc
+        svc = AlteonServiceDetail(vport=vport_val, protocol=base_proto)
+        virt.services.append(svc)
+        return svc
+
+    def parse(self, config_text: str) -> None:
+        self.virts.clear()
+        self.groups.clear()
+        self.healthchecks.clear()
+        self.reals: dict[str, AlteonRealDetail] = {}
+
+
+        current_kind: str | None = None
+        current_virt: AlteonVirtDetail | None = None
+        current_svc: AlteonServiceDetail | None = None
+        current_group: AlteonGroupDetail | None = None
+        current_hc: AlteonHealthCheckDetail | None = None
+        current_real: None
+
+        for raw_line in config_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+
+            if self._RE_ANY_SECTION.match(stripped):
+                current_kind = None
+                current_svc = None
+                current_hc = None
+
+                if m := self._RE_HC_SUB.match(stripped):
+                    hc_name, hc_type, _sub = m.group(1), m.group(2) or "", m.group(3)
+                    hc = self.healthchecks.setdefault(
+                        hc_name, AlteonHealthCheckDetail(name=hc_name, hc_type=hc_type)
+                    )
+                    if hc_type and not hc.hc_type:
+                        hc.hc_type = hc_type
+                    current_kind = "hc_sub"
+                    current_hc = hc
+                    continue
+
+                if m := self._RE_HC.match(stripped):
+                    hc_name, hc_type = m.group(1), m.group(2) or ""
+                    hc = self.healthchecks.setdefault(
+                        hc_name, AlteonHealthCheckDetail(name=hc_name, hc_type=hc_type)
+                    )
+                    if hc_type and not hc.hc_type:
+                        hc.hc_type = hc_type
+                    current_kind = "hc"
+                    current_hc = hc
+                    continue
+
+                if m := self._RE_VIRT_SVC.match(stripped):
+                    vname, vport_raw, proto = m.group(1), m.group(2), m.group(3) or ""
+                    virt = self.virts.setdefault(vname, AlteonVirtDetail(name=vname))
+                    svc = self._get_or_create_service(virt, vport_raw, proto)
+                    current_kind = "virt_svc"
+                    current_virt = virt
+                    current_svc = svc
+                    continue
+
+                if m := self._RE_VIRT.match(stripped):
+                    vname = m.group(1)
+                    virt = self.virts.setdefault(vname, AlteonVirtDetail(name=vname))
+                    current_kind = "virt"
+                    current_virt = virt
+                    continue
+
+                if m := self._RE_GROUP.match(stripped):
+                    gname = m.group(1)
+                    grp = self.groups.setdefault(gname, AlteonGroupDetail(name=gname))
+                    current_kind = "group"
+                    current_group = grp
+                    continue
+                if m := self._RE_REAL.match(stripped):
+                        rname = m.group(1)
+                        real_obj = self.reals.setdefault(rname, AlteonRealDetail(name=rname))
+                        current_kind = "real"
+                        current_real = real_obj
+                        continue
+
+                continue
+
+            tokens = self._split_tokens(stripped)
+            if not tokens:
+                continue
+            cmd = tokens[0].lower()
+
+            if current_kind == "virt" and current_virt is not None:
+                if cmd == "ena":
+                    current_virt.enabled = True
+                elif cmd == "dis":
+                    current_virt.enabled = False
+                elif cmd == "vip" and len(tokens) >= 2:
+                    current_virt.vip = tokens[1]
+
+            elif current_kind == "virt_svc" and current_svc is not None:
+                # if cmd == "ena":
+                #     current_real.enabled = True
+                # elif cmd == "dis":
+                #     current_real.enabled = False
+                # if cmd == "rip" and len(tokens) >= 2:
+                #     current_real.rip = tokens[1]
+                if cmd == "group" and len(tokens) >= 2:
+                    current_svc.group = tokens[1]
+                elif cmd == "rport" and len(tokens) >= 2:
+                    current_svc.rport = self._to_int_or_str(tokens[1])
+                elif cmd == "ptmout" and len(tokens) >= 2:
+                    current_svc.ptmout = self._to_int_or_str(tokens[1])
+                elif cmd == "redirect" and len(tokens) >= 2:
+                    current_svc.redirect = tokens[1]
+                elif cmd == "dbind" and len(tokens) >= 2:
+                    current_svc.dbind = tokens[1]
+                elif cmd == "srvrcert" and len(tokens) >= 2:
+                    current_svc.srvrcert = " ".join(tokens[1:])
+                elif cmd == "sslpol" and len(tokens) >= 2:
+                    current_svc.sslpol = tokens[1]
+                elif cmd == "httpmod" and len(tokens) >= 2:
+                    current_svc.httpmod = tokens[1]
+                elif cmd == "xforward" and len(tokens) >= 2:
+                    current_svc.xforward = tokens[1]
+
+            elif current_kind == "group" and current_group is not None:
+                if cmd == "metric" and len(tokens) >= 2:
+                    current_group.metric = tokens[1]
+                elif cmd == "health" and len(tokens) >= 2:
+                    current_group.health = tokens[1]
+                elif cmd == "backup" and len(tokens) >= 2:
+                    current_group.backup = tokens[1]
+                elif cmd == "add" and len(tokens) >= 2 and tokens[1] not in current_group.reals:
+                    current_group.reals.append(tokens[1])
+
+            elif current_kind == "real" and current_real is not None:
+                if cmd == "ena":
+                    current_real.enabled = True
+                elif cmd == "dis":
+                    current_real.enabled = False
+                elif cmd == "rip" and len(tokens) >= 2:
+                    current_real.rip = tokens[1]
+
+            elif current_kind in ("hc", "hc_sub") and current_hc is not None:
+                if cmd == "dport" and len(tokens) >= 2:
+                    current_hc.dport = self._to_int_or_str(tokens[1])
+                elif cmd == "inter" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_hc.interval = int(tokens[1])
+                elif cmd == "retry" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_hc.retries_fail = int(tokens[1])
+                elif cmd == "restr" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_hc.retries_restore = int(tokens[1])
+                elif cmd == "timeout" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_hc.timeout = int(tokens[1])
+                elif cmd == "path" and len(tokens) >= 2:
+                    current_hc.path = tokens[1]
+
+    def format_lines(
+            self,
+            virt_name: str,
+            vport: int | str | None = None,
+            real_pips: dict[str, str] | None = None,
+    ) -> str:
+        detail = self.get_virt_detail(virt_name, vport=vport)
+        if not detail:
+            return f"Name: {virt_name}"
+
+        pips_map = real_pips or {}
+        svc = detail["services"][0] if detail["services"] else {}
+        svc_vport = svc.get("vport") if svc.get("vport") is not None else vport
+        vip_str = f"{detail['vip']}:{svc_vport}" if detail.get("vip") and svc_vport is not None else (
+                    detail.get("vip") or "-")
+
+        grp_name = svc.get("group") or "-"
+        hc = svc.get("healthcheck") or {}
+        timing = hc.get("timing_summary") or "5/4/2/5"
+        metric = svc.get("metric") or "-"
+        proto = svc.get("protocol") or "-"
+
+        lines = [
+            f"Name: {detail['virt_name']}",
+            f"VIP: {vip_str}",
+            f"Group: {grp_name} ({proto}: {metric} {timing})",
+            f"Healthcheck Group: {hc.get('name') or '-'}",
+        ]
+
+        rport = svc.get("rport")
+        for idx, rname in enumerate(svc.get("reals") or [], start=1):
+            real_obj = self.reals.get(rname)
+            ip_val = (real_obj.rip if real_obj and real_obj.rip else None) or rname
+            rip_str = f"{ip_val}:{rport}" if rport is not None else ip_val
+            pip_val = pips_map.get(rname) or pips_map.get(ip_val)
+            if pip_val:
+                rip_str += f" ({pip_val})"
+            if real_obj and not real_obj.enabled:
+                rip_str += " | OFF"
+            lines.append(f"RIP {idx}: {rip_str}")
+
+        return "\n".join(lines)
+
+    def get_virt_detail(
+        self, virt_name: str, vport: int | str | None = None
+    ) -> dict | None:
+        virt = self.virts.get(virt_name)
+        if not virt:
+            return None
+
+        services_out: list[dict] = []
+        for svc in virt.services:
+            if vport is not None and str(svc.vport) != str(vport):
+                continue
+
+            grp = self.groups.get(svc.group) if svc.group else None
+            hc = self.healthchecks.get(grp.health) if (grp and grp.health) else None
+
+            hc_dict = None
+            if grp and grp.health:
+                hc_dict = {
+                    "name": grp.health,
+                    "type": hc.hc_type if hc else "",
+                    "dport": hc.dport if hc else None,
+                    "interval": hc.interval if hc else 5,
+                    "retries_fail": hc.retries_fail if hc else 4,
+                    "retries_restore": hc.retries_restore if hc else 2,
+                    "timeout": hc.timeout if hc else 5,
+                    "path": hc.path if hc else None,
+                    "timing_summary": (
+                        f"{hc.interval if hc else 5}/"
+                        f"{hc.retries_fail if hc else 4}/"
+                        f"{hc.retries_restore if hc else 2}/"
+                        f"{hc.timeout if hc else 5}"
+                    ),
+                }
+
+            services_out.append({
+                "vport": svc.vport,
+                "protocol": svc.protocol,
+                "rport": svc.rport,
+                "group": svc.group,
+                "metric": grp.metric if grp else None,
+                "backup": grp.backup if grp else None,
+                "reals": grp.reals if grp else [],
+                "ptmout": svc.ptmout,
+                "redirect": svc.redirect,
+                "dbind": svc.dbind,
+                "srvrcert": svc.srvrcert,
+                "sslpol": svc.sslpol,
+                "httpmod": svc.httpmod,
+                "xforward": svc.xforward,
+                "healthcheck": hc_dict,
+            })
+
+        return {
+            "vendor": "Radware Alteon",
+            "virt_name": virt.name,
+            "vip": virt.vip,
+            "enabled": virt.enabled,
+            "services": services_out,
+        }
+
+# Detail_lb_Alteon
+    # Detail_lb_Alteon
+    def _find_virt(self, virt_name: str) -> tuple[str | None, AlteonVirtDetail | None]:
+        if virt_name in self.virts:
+            return virt_name, self.virts[virt_name]
+        target = virt_name.strip().lower()
+        for key, virt_obj in self.virts.items():
+            if key.strip().lower() == target:
+                return key, virt_obj
+        return None, None
+
+    def format_lines(
+            self,
+            virt_name: str,
+            vport: int | str | None = None,
+            real_pips: dict[str, str] | None = None,
+    ) -> str:
+        matched_name, virt_obj = self._find_virt(virt_name)
+        if not virt_obj or not matched_name:
+            return f"Name: {virt_name}\nСтатус: не найден в конфиге"
+
+        detail = self.get_virt_detail(matched_name, vport=vport)
+        if not detail:
+            return f"Name: {matched_name}"
+
+        pips_map = real_pips or {}
+        svc = detail["services"][0] if detail["services"] else {}
+        svc_vport = svc.get("vport") if svc.get("vport") is not None else vport
+        vip_str = (
+            f"{detail['vip']}:{svc_vport}"
+            if detail.get("vip") and svc_vport is not None
+            else (detail.get("vip") or "-")
+        )
+
+        grp_name = svc.get("group") or "-"
+        hc = svc.get("healthcheck") or {}
+        timing = hc.get("timing_summary") or "5/4/2/5"
+        metric = svc.get("metric") or "-"
+        proto = svc.get("protocol") or "-"
+        status_suffix = "" if detail.get("enabled", True) else " | DISABLED"
+
+        lines = [
+            f"Name: {detail['virt_name']}{status_suffix}",
+            f"VIP: {vip_str}",
+            f"Group: {grp_name} ({proto}: {metric} {timing})",
+            f"Healthcheck Group: {hc.get('name') or '-'}",
+        ]
+
+        rport = svc.get("rport")
+        for idx, rname in enumerate(svc.get("reals") or [], start=1):
+            real_obj = self.reals.get(rname)
+            ip_val = (real_obj.rip if real_obj and real_obj.rip else None) or rname
+            rip_str = f"{ip_val}:{rport}" if rport is not None else ip_val
+            pip_val = pips_map.get(rname) or pips_map.get(ip_val)
+            if pip_val:
+                rip_str += f" ({pip_val})"
+            if real_obj and not real_obj.enabled:
+                rip_str += " | OFF"
+            lines.append(f"RIP {idx}: {rip_str}")
+
+        return "\n".join(lines)
+
+    def get_details(
+            self,
+            line_num: int = 1,
+            virt_name: str | None = None,
+            vport: int | str | None = None,
+    ) -> str:
+        if virt_name:
+            matched_name, virt_obj = self._find_virt(virt_name)
+            if not virt_obj or not matched_name:
+                return f"Виртуальный сервер '{virt_name}' не найден в конфиге."
+            return self.format_lines(matched_name, vport=vport)
+
+        virt_names = [
+                         name for name, obj in self.virts.items() if getattr(obj, "enabled", True)
+                     ] or list(self.virts.keys())
+        if not virt_names:
+            return "Виртуальные серверы в конфиге не найдены."
+        idx = max(0, min(line_num - 1, len(virt_names) - 1))
+        return self.format_lines(virt_names[idx], vport=vport)

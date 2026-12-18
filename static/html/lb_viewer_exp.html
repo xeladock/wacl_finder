@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Detail LB Viewer</title>
+    <!-- Подключаем базовые стили и стили Detail LB Viewer -->
+    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/lb_viewer_exp.css">
+</head>
+<body class="lb-page-body">
+
+    <div class="lb-main-card detail-lb-card">
+        <!-- Кнопка справки -->
+        <div class="lb-help-container">
+            <button onclick="openDetailHelp()" class="lb-btn-help" title="Справка">?</button>
+        </div>
+
+        <h2 id="detail-lb-title">🔍 Detail LB Viewer</h2>
+
+        <!-- Кнопка Сохранить -->
+        <div class="lb-save-container detail-lb-save-container">
+            <button onclick="downloadDetailResult()" id="detail-lb-save-btn" class="lb-btn-save" title="Сохранить результат">💾</button>
+        </div>
+
+        <!-- Панель вывода детальной информации на всё окно -->
+        <div class="lb-results-panel detail-lb-results-panel">
+            <div id="detail-lb-content" class="detail-lb-content">
+                <p class="placeholder-text">Загрузка детальной информации по балансировке...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Подключаем скрипт логики -->
+    <script src="/static/js/lb_viewer_exp.js"></script>
+</body>
+</html>
