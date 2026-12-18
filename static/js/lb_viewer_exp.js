@@ -16,6 +16,18 @@ function formatDetailTitle(baseTitle, index, vendor = "") {
     return `${baseTitle}${numPart}${vendorPart}`;
 }
 
+function renderKeyValueRows(rows) {
+    return rows
+        .map(
+            ([key, val]) => `
+            <div class="detail-lb-kv-row">
+                <span class="detail-lb-kv-key">${escapeHtml(key)}</span>
+                <span class="detail-lb-kv-val">${escapeHtml(val)}</span>
+            </div>`
+        )
+        .join("");
+}
+
 function renderDetailData(data) {
     const container = document.getElementById("detail-lb-content");
     const titleEl = document.getElementById("detail-lb-title");
@@ -39,6 +51,7 @@ function renderDetailData(data) {
     const virtName = data.virt_name || data.dname || "Detail LB";
     const vendor = data.vendor || "";
     currentDetailTitle = virtName.replace(/[^\w.-]+/g, "_") || "detail_lb";
+
     if (titleEl) {
         titleEl.textContent = formatDetailTitle(
             `🔍 Detail LB Viewer — ${virtName}`,
@@ -70,46 +83,34 @@ function renderDetailData(data) {
         summaryRows.push(["Persistence", persistVal]);
     }
 
-    const rips = Array.isArray(data.rips) ? data.rips : [];
     const plainLines = [`virt: ${virtName}`, `vip: ${vipText}`];
-    if (data.protocol) plainLines.push(`protocol: ${data.protocol}`);
-    if (data.metric) plainLines.push(`metric: ${data.metric}`);
-    if (data.healthcheck) plainLines.push(`healthcheck: ${data.healthcheck}`);
-    if (data.cert_policy) plainLines.push(`cert_policy: ${data.cert_policy}`);
-    if (data.persistence_type) plainLines.push(`persistence: ${data.persistence_type}`);
-    if (data.persistence_timeout) plainLines.push(`persistence_timeout: ${data.persistence_timeout}`);
+    for (const [key, val] of [
+        ["protocol", data.protocol],
+        ["metric", data.metric],
+        ["healthcheck", data.healthcheck],
+        ["cert_policy", data.cert_policy],
+        ["persistence", data.persistence_type],
+        ["persistence_timeout", data.persistence_timeout],
+    ]) {
+        if (val) plainLines.push(`${key}: ${val}`);
+    }
 
-    const summaryHtml = summaryRows
-        .map(
-            ([k, v]) => `
+    const rips = Array.isArray(data.rips) ? data.rips : [];
+    const ripsRows = rips.map((r, idx) => {
+        const ip = r.ip || "-";
+        const portStr = r.port ? `:${r.port}` : "";
+        const hcStr = r.healthcheck ? `hc: ${r.healthcheck}` : "hc: -";
+        const isOff = r.enabled === false;
+        const offBadge = isOff ? ` <span class="detail-lb-off">| OFF</span>` : "";
+
+        plainLines.push(`rip ${idx + 1}: ${ip}${portStr} | ${hcStr}${isOff ? " | OFF" : ""}`);
+
+        return `
             <div class="detail-lb-kv-row">
-                <span class="detail-lb-kv-key">${escapeHtml(k)}</span>
-                <span class="detail-lb-kv-val">${escapeHtml(v)}</span>
-            </div>`
-        )
-        .join("");
-
-    const ripsHtml = rips.length
-        ? rips
-              .map((r, idx) => {
-                  const ip = r.ip || "-";
-                  const portStr = r.port ? `:${r.port}` : "";
-                  const hcStr = r.healthcheck ? `hc: ${r.healthcheck}` : "hc: -";
-                  const isOff = r.enabled === false;
-                  const offBadge = isOff ? ` <span class="detail-lb-off">| OFF</span>` : "";
-
-                  plainLines.push(
-                      `rip ${idx + 1}: ${ip}${portStr} | ${hcStr}${isOff ? " | OFF" : ""}`
-                  );
-
-                  return `
-                  <div class="detail-lb-kv-row">
-                      <span class="detail-lb-kv-key">rip ${idx + 1}: ${escapeHtml(ip)}${escapeHtml(portStr)}${offBadge}</span>
-                      <span class="detail-lb-kv-val">${escapeHtml(hcStr)}</span>
-                  </div>`;
-              })
-              .join("")
-        : `<p class="placeholder-text">Реальные серверы не найдены.</p>`;
+                <span class="detail-lb-kv-key">rip ${idx + 1}: ${escapeHtml(ip)}${escapeHtml(portStr)}${offBadge}</span>
+                <span class="detail-lb-kv-val">${escapeHtml(hcStr)}</span>
+            </div>`;
+    });
 
     currentDetailText = plainLines.join("\n");
 
@@ -117,11 +118,11 @@ function renderDetailData(data) {
         <div class="detail-lb-grid">
             <div class="detail-lb-box">
                 <div class="detail-lb-box-title">Параметры балансировки</div>
-                <div class="detail-lb-kv-list">${summaryHtml}</div>
+                <div class="detail-lb-kv-list">${renderKeyValueRows(summaryRows)}</div>
             </div>
             <div class="detail-lb-box">
                 <div class="detail-lb-box-title">Реальные серверы (RIP) и Healthcheck</div>
-                <div class="detail-lb-kv-list">${ripsHtml}</div>
+                <div class="detail-lb-kv-list">${ripsRows.length ? ripsRows.join("") : `<p class="placeholder-text">Реальные серверы не найдены.</p>`}</div>
             </div>
         </div>
     `;
@@ -172,9 +173,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
 
         const query = new URLSearchParams({ device, line });
-        if (params.get("index")) query.set("index", params.get("index"));
-        if (params.get("virt")) query.set("virt", params.get("virt"));
-        if (params.get("vport")) query.set("vport", params.get("vport"));
+        for (const key of ["index", "virt", "vport"]) {
+            const val = params.get(key);
+            if (val) query.set(key, val);
+        }
         apiUrl = `/api/lb/detail?${query.toString()}`;
     }
 

@@ -2,27 +2,21 @@ import os
 from fastapi import HTTPException
 
 from path import DATA_DIR
-from unpack_lb_parser import (Alteon_LB_Parser, Citrix_LB_Parser)
+from unpack_lb_parser import Alteon_LB_Parser, Citrix_LB_Parser
 
-BASE_DIR = DATA_DIR + "/config_files_clear"
-# print(BASE_DIR)
+BASE_DIR = os.path.join(DATA_DIR, "config_files_clear")
+
+vendor_map = {
+    "AlteonOS": Alteon_LB_Parser,
+    "Citrix MPX": Citrix_LB_Parser,
+}
+
 
 def find_device_config(device: str) -> str | None:
-    for root, dirs, files in os.walk(BASE_DIR):
+    for root, _dirs, files in os.walk(BASE_DIR):
         if device in files:
             return os.path.join(root, device)
     return None
-
-vendor_map = {
-        "AlteonOS": Alteon_LB_Parser,
-        "Citrix MPX":Citrix_LB_Parser,
-    }
-
-
-
-# def get_lb_parser_class(vendor: str):
-#
-#     return vendor_map.get(vendor)
 
 
 def resolve_device_parser(device: str):
@@ -31,19 +25,16 @@ def resolve_device_parser(device: str):
         raise HTTPException(status_code=400, detail="Не указано имя устройства.")
 
     file_path = find_device_config(clean_device)
-    print(file_path)
     if not file_path:
-        raise HTTPException(status_code=404, detail=f"Устройство не найдено.")
+        raise HTTPException(status_code=404, detail="Устройство не найдено.")
 
     vendor = os.path.basename(os.path.dirname(file_path))
-    # print("vendor is", vendor)
     parser_class = vendor_map.get(vendor)
-
-    print("pc is", parser_class)
     if not parser_class:
-        raise HTTPException(status_code=400, detail=f"Вендор не поддерживается.")
+        raise HTTPException(status_code=400, detail="Вендор не поддерживается.")
 
     return file_path, vendor, parser_class
+
 
 def _format_lb_rule(rec: dict, index: int) -> dict:
     vip = rec.get("vip") or "-"
@@ -85,34 +76,8 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
         "raw_line": "\n".join(lines),
         "raw": rec,
     }
-# def _format_gslb_rule(rec: dict, index: int) -> dict:
-#     print("gslb")
-#     # print("[PARSER FILE]", Alteon_LB_Parser.__module__, Alteon_LB_Parser.__file__, flush=True)
-#     dname = rec.get("dname") or "-"
-#     rr = rec.get("rr", 1)
-#     active_cnt = rec.get("active_reals_count", 0)
-#     total_cnt = rec.get("total_reals_count", 0)
-#
-#     lines = [
-#         f"DNS lookup ({rr}/{total_cnt})",
-#         f"servers: ({active_cnt}/{total_cnt})",
-#     ]
-#
-#     for idx, t in enumerate(rec.get("targets") or [], start=1):
-#         rip_val = t.get("rip") or t.get("name") or "-"
-#         weight = t.get("weight")
-#         if weight is not None and str(weight) != "":
-#             lines.append(f"rip {idx}: {rip_val} ({weight})")
-#         else:
-#             lines.append(f"rip {idx}: {rip_val}")
-#
-#     return {
-#         "line_number": index,
-#         "virt_name": dname,
-#         "lb_type": "GSLB",
-#         "raw_line": "\n".join(lines),
-#         "raw": rec,
-#     }
+
+
 def _format_gslb_rule(rec: dict, index: int) -> dict:
     dname = rec.get("dname") or "-"
     dns_lookup = rec.get("dns_lookup", rec.get("rr", 2))
@@ -145,6 +110,8 @@ def _format_gslb_rule(rec: dict, index: int) -> dict:
         "raw_line": "\n".join(lines),
         "raw": rec,
     }
+
+
 def run_lb_search(device: str, query: str = "") -> dict:
     file_path, vendor, parser_class = resolve_device_parser(device)
 
@@ -194,8 +161,7 @@ def run_lb_search(device: str, query: str = "") -> dict:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка парсинга LB ({vendor}): {e}")
-    # print("[LB] gslb_rules count:", len(getattr(parser, "gslb_rules", {})), flush=True)
-    # print("[LB] gslb_records matched:", len(gslb_records), flush=True)
+
     return {
         "device": device,
         "vendor": vendor,

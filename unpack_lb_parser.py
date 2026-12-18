@@ -939,10 +939,10 @@ class AlteonHealthCheckDetail:
     name: str
     hc_type: str = ""
     dport: int | str | None = None
-    interval: int = 5       # inter (default 5)
-    retries_fail: int = 4   # retry (default 4)
-    retries_restore: int = 2  # restr (default 2)
-    timeout: int = 5        # timeout (default 5)
+    interval: int = 5        # inter (default 5)
+    retries_fail: int = 4    # retry (default 4)
+    retries_restore: int = 2 # restr (default 2)
+    timeout: int = 5         # timeout (default 5)
     path: str | None = None
 
 
@@ -977,11 +977,13 @@ class AlteonVirtDetail:
     enabled: bool = True
     services: list[AlteonServiceDetail] = field(default_factory=list)
 
+
 @dataclass
 class AlteonRealDetail:
     name: str
     rip: str | None = None
     enabled: bool = True
+
 
 class Detail_lb_Alteon:
     """Извлекает детальную информацию по LB-балансировкам из конфига Radware Alteon."""
@@ -993,7 +995,6 @@ class Detail_lb_Alteon:
     _RE_HC_SUB = re.compile(r"^/c/slb/advhc/health\s+(\S+)(?:\s+(\S+))?/(\S+)\s*$", re.I)
     _RE_ANY_SECTION = re.compile(r"^/\S+")
     _RE_REAL = re.compile(r"^/c/slb/real\s+(\S+)\s*$", re.I)
-
 
     def __init__(self, config_text: str = "") -> None:
         self.virts: dict[str, AlteonVirtDetail] = {}
@@ -1014,6 +1015,13 @@ class Detail_lb_Alteon:
     def _to_int_or_str(val: str) -> int | str:
         return int(val) if val.isdigit() else val
 
+    @staticmethod
+    def _normalize_port(val: int | str | None) -> str:
+        if val is None:
+            return ""
+        text = str(val).strip().lower()
+        return text.rsplit("/", 1)[-1]
+
     def _get_or_create_service(
         self, virt: AlteonVirtDetail, vport_raw: str, proto: str
     ) -> AlteonServiceDetail:
@@ -1032,15 +1040,14 @@ class Detail_lb_Alteon:
         self.virts.clear()
         self.groups.clear()
         self.healthchecks.clear()
-        self.reals: dict[str, AlteonRealDetail] = {}
-
+        self.reals.clear()
 
         current_kind: str | None = None
         current_virt: AlteonVirtDetail | None = None
         current_svc: AlteonServiceDetail | None = None
         current_group: AlteonGroupDetail | None = None
         current_hc: AlteonHealthCheckDetail | None = None
-        current_real: None
+        current_real: AlteonRealDetail | None = None
 
         for raw_line in config_text.splitlines():
             stripped = raw_line.strip()
@@ -1051,6 +1058,7 @@ class Detail_lb_Alteon:
                 current_kind = None
                 current_svc = None
                 current_hc = None
+                current_real = None
 
                 if m := self._RE_HC_SUB.match(stripped):
                     hc_name, hc_type, _sub = m.group(1), m.group(2) or "", m.group(3)
@@ -1096,12 +1104,13 @@ class Detail_lb_Alteon:
                     current_kind = "group"
                     current_group = grp
                     continue
+
                 if m := self._RE_REAL.match(stripped):
-                        rname = m.group(1)
-                        real_obj = self.reals.setdefault(rname, AlteonRealDetail(name=rname))
-                        current_kind = "real"
-                        current_real = real_obj
-                        continue
+                    rname = m.group(1)
+                    real_obj = self.reals.setdefault(rname, AlteonRealDetail(name=rname))
+                    current_kind = "real"
+                    current_real = real_obj
+                    continue
 
                 continue
 
@@ -1119,12 +1128,6 @@ class Detail_lb_Alteon:
                     current_virt.vip = tokens[1]
 
             elif current_kind == "virt_svc" and current_svc is not None:
-                # if cmd == "ena":
-                #     current_real.enabled = True
-                # elif cmd == "dis":
-                #     current_real.enabled = False
-                # if cmd == "rip" and len(tokens) >= 2:
-                #     current_real.rip = tokens[1]
                 if cmd == "group" and len(tokens) >= 2:
                     current_svc.group = tokens[1]
                 elif cmd == "rport" and len(tokens) >= 2:
@@ -1176,59 +1179,26 @@ class Detail_lb_Alteon:
                 elif cmd == "path" and len(tokens) >= 2:
                     current_hc.path = tokens[1]
 
-    def format_lines(
-            self,
-            virt_name: str,
-            vport: int | str | None = None,
-            real_pips: dict[str, str] | None = None,
-    ) -> str:
-        detail = self.get_virt_detail(virt_name, vport=vport)
-        if not detail:
-            return f"Name: {virt_name}"
-
-        pips_map = real_pips or {}
-        svc = detail["services"][0] if detail["services"] else {}
-        svc_vport = svc.get("vport") if svc.get("vport") is not None else vport
-        vip_str = f"{detail['vip']}:{svc_vport}" if detail.get("vip") and svc_vport is not None else (
-                    detail.get("vip") or "-")
-
-        grp_name = svc.get("group") or "-"
-        hc = svc.get("healthcheck") or {}
-        timing = hc.get("timing_summary") or "5/4/2/5"
-        metric = svc.get("metric") or "-"
-        proto = svc.get("protocol") or "-"
-
-        lines = [
-            f"Name: {detail['virt_name']}",
-            f"VIP: {vip_str}",
-            f"Group: {grp_name} ({proto}: {metric} {timing})",
-            f"Healthcheck Group: {hc.get('name') or '-'}",
-        ]
-
-        rport = svc.get("rport")
-        for idx, rname in enumerate(svc.get("reals") or [], start=1):
-            real_obj = self.reals.get(rname)
-            ip_val = (real_obj.rip if real_obj and real_obj.rip else None) or rname
-            rip_str = f"{ip_val}:{rport}" if rport is not None else ip_val
-            pip_val = pips_map.get(rname) or pips_map.get(ip_val)
-            if pip_val:
-                rip_str += f" ({pip_val})"
-            if real_obj and not real_obj.enabled:
-                rip_str += " | OFF"
-            lines.append(f"RIP {idx}: {rip_str}")
-
-        return "\n".join(lines)
+    def _find_virt(self, virt_name: str) -> tuple[str | None, AlteonVirtDetail | None]:
+        if virt_name in self.virts:
+            return virt_name, self.virts[virt_name]
+        target = virt_name.strip().lower()
+        for key, virt_obj in self.virts.items():
+            if key.strip().lower() == target:
+                return key, virt_obj
+        return None, None
 
     def get_virt_detail(
         self, virt_name: str, vport: int | str | None = None
     ) -> dict | None:
-        virt = self.virts.get(virt_name)
-        if not virt:
+        matched_name, virt = self._find_virt(virt_name)
+        if not virt or not matched_name:
             return None
 
+        target_port = self._normalize_port(vport)
         services_out: list[dict] = []
         for svc in virt.services:
-            if vport is not None and str(svc.vport) != str(vport):
+            if target_port and self._normalize_port(svc.vport) != target_port:
                 continue
 
             grp = self.groups.get(svc.group) if svc.group else None
@@ -1236,21 +1206,20 @@ class Detail_lb_Alteon:
 
             hc_dict = None
             if grp and grp.health:
+                interval = hc.interval if hc else 5
+                retries_fail = hc.retries_fail if hc else 4
+                retries_restore = hc.retries_restore if hc else 2
+                timeout = hc.timeout if hc else 5
                 hc_dict = {
                     "name": grp.health,
                     "type": hc.hc_type if hc else "",
                     "dport": hc.dport if hc else None,
-                    "interval": hc.interval if hc else 5,
-                    "retries_fail": hc.retries_fail if hc else 4,
-                    "retries_restore": hc.retries_restore if hc else 2,
-                    "timeout": hc.timeout if hc else 5,
+                    "interval": interval,
+                    "retries_fail": retries_fail,
+                    "retries_restore": retries_restore,
+                    "timeout": timeout,
                     "path": hc.path if hc else None,
-                    "timing_summary": (
-                        f"{hc.interval if hc else 5}/"
-                        f"{hc.retries_fail if hc else 4}/"
-                        f"{hc.retries_restore if hc else 2}/"
-                        f"{hc.timeout if hc else 5}"
-                    ),
+                    "timing_summary": f"{interval}/{retries_fail}/{retries_restore}/{timeout}",
                 }
 
             services_out.append({
@@ -1279,22 +1248,11 @@ class Detail_lb_Alteon:
             "services": services_out,
         }
 
-# Detail_lb_Alteon
-    # Detail_lb_Alteon
-    def _find_virt(self, virt_name: str) -> tuple[str | None, AlteonVirtDetail | None]:
-        if virt_name in self.virts:
-            return virt_name, self.virts[virt_name]
-        target = virt_name.strip().lower()
-        for key, virt_obj in self.virts.items():
-            if key.strip().lower() == target:
-                return key, virt_obj
-        return None, None
-
     def format_lines(
-            self,
-            virt_name: str,
-            vport: int | str | None = None,
-            real_pips: dict[str, str] | None = None,
+        self,
+        virt_name: str,
+        vport: int | str | None = None,
+        real_pips: dict[str, str] | None = None,
     ) -> str:
         matched_name, virt_obj = self._find_virt(virt_name)
         if not virt_obj or not matched_name:
@@ -1342,10 +1300,10 @@ class Detail_lb_Alteon:
         return "\n".join(lines)
 
     def get_details(
-            self,
-            line_num: int = 1,
-            virt_name: str | None = None,
-            vport: int | str | None = None,
+        self,
+        line_num: int = 1,
+        virt_name: str | None = None,
+        vport: int | str | None = None,
     ) -> str:
         if virt_name:
             matched_name, virt_obj = self._find_virt(virt_name)
@@ -1354,8 +1312,8 @@ class Detail_lb_Alteon:
             return self.format_lines(matched_name, vport=vport)
 
         virt_names = [
-                         name for name, obj in self.virts.items() if getattr(obj, "enabled", True)
-                     ] or list(self.virts.keys())
+            name for name, obj in self.virts.items() if getattr(obj, "enabled", True)
+        ] or list(self.virts.keys())
         if not virt_names:
             return "Виртуальные серверы в конфиге не найдены."
         idx = max(0, min(line_num - 1, len(virt_names) - 1))
