@@ -38,27 +38,28 @@ function renderDetailData(data) {
         currentDetailText = "";
         return;
     }
-
+    const numPart = currentDetailIndex ? ` #${currentDetailIndex}` : "";
     if (typeof data === "string") {
         currentDetailText = data;
         if (titleEl) {
-            titleEl.textContent = formatDetailTitle("🔍 Detail LB Viewer", currentDetailIndex);
+
+            titleEl.textContent = `⚖️ Detail LoadBalancer${numPart} policy`;
         }
         container.innerHTML = `<pre class="detail-lb-pre">${escapeHtml(data)}</pre>`;
         return;
     }
 
-    const virtName = data.virt_name || data.dname || "Detail LB";
-    const vendor = data.vendor || "";
+//    const virtName = data.virt_name || data.dname || "Detail LB";
+//    const vendor = data.vendor || "";
     currentDetailTitle = virtName.replace(/[^\w.-]+/g, "_") || "detail_lb";
-
-    if (titleEl) {
-        titleEl.textContent = formatDetailTitle(
-            `🔍 Detail LB Viewer — ${virtName}`,
-            currentDetailIndex,
-            vendor
-        );
-    }
+//
+//    if (titleEl) {
+//        titleEl.textContent = formatDetailTitle(
+//            `⚖️ Detail LB Policy — ${virtName}`,
+//            currentDetailIndex,
+//            vendor
+//        );
+//    }
 
     const auxLabel = (
         data.aux_ip_label || (vendor.toLowerCase().includes("citrix") ? "snip" : "pip")
@@ -162,7 +163,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const titleEl = document.getElementById("detail-lb-title");
     if (titleEl && ruleIndex) {
-        titleEl.textContent = formatDetailTitle("🔍 Detail LB Viewer", ruleIndex);
+        titleEl.textContent = formatDetailTitle("⚖️ Detail LoadBalancer policy");
     }
 
     let apiUrl = params.get("api_url") || params.get("url");

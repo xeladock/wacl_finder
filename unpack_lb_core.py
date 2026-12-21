@@ -20,16 +20,19 @@ def find_device_config(device: str) -> str | None:
 
 
 def resolve_device_parser(device: str):
+    print("resolve")
     clean_device = device.strip().split(":")[0].strip()
     if not clean_device:
         raise HTTPException(status_code=400, detail="Не указано имя устройства.")
 
     file_path = find_device_config(clean_device)
+    print('file path is', file_path)
     if not file_path:
         raise HTTPException(status_code=404, detail="Устройство не найдено.")
 
     vendor = os.path.basename(os.path.dirname(file_path))
     parser_class = vendor_map.get(vendor)
+    print(parser_class)
     if not parser_class:
         raise HTTPException(status_code=400, detail="Вендор не поддерживается.")
 
@@ -69,6 +72,27 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
             line += " | OFF"
         lines.append(line)
 
+    backup_group = rec.get("backup_group")
+    backup_reals = rec.get("backup_reals") or []
+
+    if backup_group:
+        lines.append(f"backup group: {backup_group}")
+        for idx, b in enumerate(backup_reals, start=1):
+            b_rip = b.get("rip") or "-"
+            b_pip = b.get("pip")
+            line = f"backup {idx}: {b_rip} (pip: {b_pip})" if b_pip else f"backup {idx}: {b_rip}"
+            if not b.get("enabled", True):
+                line += " | OFF"
+            lines.append(line)
+    elif backup_reals:
+        b = backup_reals[0]
+        b_rip = b.get("rip") or "-"
+        b_pip = b.get("pip")
+        line = f"backup: {b_rip} (pip: {b_pip})" if b_pip else f"backup: {b_rip}"
+        if not b.get("enabled", True):
+            line += " | OFF"
+        lines.append(line)
+
     return {
         "line_number": index,
         "virt_name": rec.get("virt_name") or "-",
@@ -83,6 +107,7 @@ def _format_gslb_rule(rec: dict, index: int) -> dict:
     dns_lookup = rec.get("dns_lookup", rec.get("rr", 2))
     active_cnt = rec.get("active_reals_count", 0)
     total_cnt = rec.get("total_reals_count", 0)
+    # print("gslb")
 
     lines = [
         f"DNS lookup ({dns_lookup}/{total_cnt})",
@@ -114,6 +139,7 @@ def _format_gslb_rule(rec: dict, index: int) -> dict:
 
 def run_lb_search(device: str, query: str = "") -> dict:
     file_path, vendor, parser_class = resolve_device_parser(device)
+    print(file_path)
 
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:

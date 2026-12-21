@@ -55,6 +55,7 @@ class AlteonGroup:
     name: str
     metric: str | None = None
     health: str | None = None
+    backup: str | None = None
     reals: list[str] = field(default_factory=list)
     raw_lines: list[str] = field(default_factory=list)
 
@@ -130,13 +131,14 @@ class Alteon_LB_Parser:
         self.gslb_networks.clear()
 
         current_kind: str | None = None
-        current_virt: AlteonVirt | None = None
-        current_svc: AlteonService | None = None
-        current_group: AlteonGroup | None = None
-        current_real: AlteonReal | None = None
-        current_gslb_rule: AlteonGslbRule | None = None
-        current_gslb_metric: AlteonGslbMetric | None = None
-        current_gslb_net: AlteonGslbNetwork | None = None
+        current_virt: AlteonVirtDetail | None = None
+        current_svc: AlteonServiceDetail | None = None
+        current_group: AlteonGroupDetail | None = None
+        current_hc: AlteonHealthCheckDetail | None = None
+        current_real: AlteonRealDetail | None = None
+        current_gslb_rule: AlteonGslbRuleDetail | None = None
+        current_gslb_metric: AlteonGslbMetricDetail | None = None
+        current_gslb_net: AlteonGslbNetworkDetail | None = None
 
         for raw_line in config_text.splitlines():
             stripped = raw_line.strip()
@@ -269,9 +271,10 @@ class Alteon_LB_Parser:
                     current_group.metric = tokens[1]
                 elif cmd == "health" and len(tokens) >= 2:
                     current_group.health = tokens[1]
+                elif cmd == "backup" and len(tokens) >= 2:
+                    current_group.backup = tokens[1]
                 elif cmd == "add" and len(tokens) >= 2 and tokens[1] not in current_group.reals:
                     current_group.reals.append(tokens[1])
-
             elif current_kind == "real" and current_real is not None:
                 current_real.raw_lines.append(raw_line)
                 if cmd == "dis":
@@ -288,37 +291,39 @@ class Alteon_LB_Parser:
                     if ip:
                         current_real.pip = ip
             elif current_kind == "gslb_rule" and current_gslb_rule is not None:
-                current_gslb_rule.raw_lines.append(raw_line)
-                if cmd == "dis":
-                    current_gslb_rule.enabled = False
-                elif cmd == "ena":
+                if cmd == "ena":
                     current_gslb_rule.enabled = True
+                elif cmd == "dis":
+                    current_gslb_rule.enabled = False
+                elif cmd == "ttl" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_gslb_rule.ttl = int(tokens[1])
+                elif cmd == "rr" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_gslb_rule.rr = int(tokens[1])
                 elif cmd == "dname":
-                    m_dname = re.match(r'^dname\s+"([^"]+)"\s*$', stripped, flags=re.IGNORECASE) or re.match(
-                        r"^dname\s+(\S+)\s*$", stripped, flags=re.IGNORECASE
+                    m_dname = re.match(r'^dname\s+"([^"]+)"\s*$', stripped, flags=re.I) or re.match(
+                        r"^dname\s+(\S+)\s*$", stripped, flags=re.I
                     )
                     if m_dname:
                         current_gslb_rule.dname = m_dname.group(1).strip()
-                elif cmd == "rr" and len(tokens) >= 2 and tokens[1].isdigit():
-                    current_gslb_rule.rr = int(tokens[1])
+
             elif current_kind == "gslb_metric" and current_gslb_metric is not None:
-                if current_gslb_rule is not None:
-                    current_gslb_rule.raw_lines.append(raw_line)
                 if cmd == "gmetric" and len(tokens) >= 2:
                     current_gslb_metric.gmetric = tokens[1]
                 elif cmd == "addnet" and len(tokens) >= 2 and tokens[1] not in current_gslb_metric.networks:
                     current_gslb_metric.networks.append(tokens[1])
 
             elif current_kind == "gslb_net" and current_gslb_net is not None:
-                current_gslb_net.raw_lines.append(raw_line)
-                if cmd == "dis":
-                    current_gslb_net.enabled = False
-                elif cmd == "ena":
+                if cmd == "ena":
                     current_gslb_net.enabled = True
+                elif cmd == "dis":
+                    current_gslb_net.enabled = False
+                elif cmd == "sip" and len(tokens) >= 2:
+                    current_gslb_net.sip = tokens[1]
                 elif cmd == "addreal" and len(tokens) >= 2:
                     rname = tokens[1]
                     weight = tokens[2] if len(tokens) >= 3 else None
                     current_gslb_net.reals.append((rname, weight))
+
     def iter_active_gslb_bindings(self) -> Iterable[dict]:
         """Возвращает активные правила GSLB, отсортированные по приоритету (weight)."""
         for rule in self.gslb_rules.values():
@@ -430,6 +435,39 @@ class Alteon_LB_Parser:
             if r["pip"]:
                 pip_set.add(r["pip"])
 
+        backup_group: str | None = None
+        backup_reals: list[dict] = []
+
+        backup_target = grp.backup if grp else None
+        if backup_target:
+            resolved_real_name = backup_target if backup_target in self.reals else None
+            if not resolved_real_name and backup_target.startswith("r"):
+                candidate = backup_target[1:]
+                if candidate in self.reals:
+                    resolved_real_name = candidate
+
+            if backup_target in self.groups:
+                backup_group = backup_target
+                bgrp = self.groups[backup_target]
+                for rname in bgrp.reals:
+                    real = self.reals.get(rname)
+                    if real and real.rip:
+                        backup_reals.append({
+                            "name": real.name,
+                            "rip": real.rip,
+                            "pip": None if vip_pip else real.pip,
+                            "enabled": real.enabled,
+                        })
+            elif resolved_real_name:
+                real = self.reals[resolved_real_name]
+                if real.rip:
+                    backup_reals.append({
+                        "name": real.name,
+                        "rip": real.rip,
+                        "pip": None if vip_pip else real.pip,
+                        "enabled": real.enabled,
+                    })
+
         return {
             "device": self.device_name,
             "vendor": "Radware Alteon",
@@ -445,6 +483,9 @@ class Alteon_LB_Parser:
             "metric": grp.metric if grp else None,
             "health": grp.health if grp else None,
             "reals": reals_data,
+            "backup": grp.backup if grp else None,
+            "backup_group": backup_group,
+            "backup_reals": backup_reals,
             "rip_list": [r["rip"] for r in reals_data if r["rip"]],
             "pip_list": sorted(pip_set),
         }
@@ -492,13 +533,44 @@ class Alteon_LB_Parser:
                 continue
             if port_q is not None and str(rec["vport"]) != port_q:
                 continue
-            if rip_q and rip_q not in rec["rip_list"]:
+
+            backup_reals = rec.get("backup_reals") or []
+            backup_rips = {b.get("rip") for b in backup_reals if b.get("rip")}
+            backup_pips = {b.get("pip") for b in backup_reals if b.get("pip")}
+
+            if rip_q and rip_q not in rec["rip_list"] and rip_q not in backup_rips:
                 continue
-            if pip_q and pip_q not in rec["pip_list"]:
+            if pip_q and pip_q not in rec["pip_list"] and pip_q not in backup_pips:
                 continue
             results.append(rec)
 
         return results
+    # def search(
+    #         self,
+    #         *,
+    #         vip: str | None = _build_record
+    #         port: int | str | None = None,
+    #         rip: str | None = None,
+    #         pip: str | None = None,
+    # ) -> list[dict]:
+    #     vip_q = vip.strip() if vip else None
+    #     rip_q = rip.strip() if rip else None
+    #     pip_q = pip.strip() if pip else None
+    #     port_q = str(port).strip() if port is not None and str(port).strip() != "" else None
+    #
+    #     results: list[dict] = []
+    #     for rec in self.iter_active_bindings():
+    #         if vip_q and rec["vip"] != vip_q:
+    #             continue
+    #         if port_q is not None and str(rec["vport"]) != port_q:
+    #             continue
+    #         if rip_q and rip_q not in rec["rip_list"]:
+    #             continue
+    #         if pip_q and pip_q not in rec["pip_list"]:
+    #             continue
+    #         results.append(rec)
+    #
+    #     return results
 
 
 
@@ -929,9 +1001,7 @@ class Citrix_LB_Parser:
 # DETAIL ALTEON
 
 
-import re
-import shlex
-from dataclasses import dataclass, field
+
 
 
 @dataclass
@@ -939,11 +1009,13 @@ class AlteonHealthCheckDetail:
     name: str
     hc_type: str = ""
     dport: int | str | None = None
-    interval: int = 5        # inter (default 5)
-    retries_fail: int = 4    # retry (default 4)
-    retries_restore: int = 2 # restr (default 2)
-    timeout: int = 5         # timeout (default 5)
+    interval: int = 5          # inter (default 5)
+    retries_fail: int = 4      # retry (default 4)
+    retries_restore: int = 2   # restr (default 2)
+    timeout: int = 5           # timeout (default 5)
     path: str | None = None
+    logexp: str | None = None
+    extra_lines: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -959,6 +1031,7 @@ class AlteonGroupDetail:
 class AlteonServiceDetail:
     vport: int | str
     protocol: str = ""
+    pip: str | None = None
     group: str | None = None
     rport: int | str | None = None
     ptmout: int | str | None = None
@@ -968,6 +1041,11 @@ class AlteonServiceDetail:
     sslpol: str | None = None
     httpmod: str | None = None
     xforward: str | None = None
+    pbind: str | None = None
+    action: str | None = None
+    applicid: str | None = None
+    rcount: str | None = None
+    additional: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -983,24 +1061,66 @@ class AlteonRealDetail:
     name: str
     rip: str | None = None
     enabled: bool = True
+    pip: str | None = None
+    health: str | None = None
+
+@dataclass
+class AlteonGslbMetricDetail:
+    metric_id: str
+    gmetric: str | None = None
+    networks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AlteonGslbNetworkDetail:
+    net_id: str
+    enabled: bool = True
+    sip: str | None = None
+    reals: list[tuple[str, str | None]] = field(default_factory=list)
+
+
+@dataclass
+class AlteonGslbRuleDetail:
+    rule_id: str
+    dname: str = ""
+    ttl: int | None = None
+    rr: int = 2
+    enabled: bool = True
+    metrics: list[AlteonGslbMetricDetail] = field(default_factory=list)
 
 
 class Detail_lb_Alteon:
     """Извлекает детальную информацию по LB-балансировкам из конфига Radware Alteon."""
 
+    """Извлекает детальную информацию по LB-балансировкам из конфига Radware Alteon."""
+
     _RE_VIRT = re.compile(r"^/c/slb/virt\s+(\S+)\s*$", re.I)
-    _RE_VIRT_SVC = re.compile(r"^/c/slb/virt\s+(\S+)/service\s+(\S+)(?:\s+(\S+))?\s*$", re.I)
+    _RE_VIRT_SVC = re.compile(
+        r"^/c/slb/virt\s+(\S+)/service\s+(\S+?)(?:/(\S+))?(?:\s+(.+))?$", re.I
+    )
+    _RE_VIRT_SVC_PIP = re.compile(
+        r"^/c/slb/virt\s+(\S+)/service\s+(\S+?)(?:/(.+?))?/pip\s*$", re.I
+    )
+    _RE_REAL_PIP = re.compile(r"^/c/slb/real\s+(\S+)/adv/pip\s*$", re.I)
     _RE_GROUP = re.compile(r"^/c/slb/group\s+(\S+)\s*$", re.I)
     _RE_HC = re.compile(r"^/c/slb/advhc/health\s+(\S+)(?:\s+(\S+))?\s*$", re.I)
     _RE_HC_SUB = re.compile(r"^/c/slb/advhc/health\s+(\S+)(?:\s+(\S+))?/(\S+)\s*$", re.I)
     _RE_ANY_SECTION = re.compile(r"^/\S+")
     _RE_REAL = re.compile(r"^/c/slb/real\s+(\S+)\s*$", re.I)
+    _RE_IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+    _RE_GSLB_RULE_METRIC = re.compile(r"^/c/slb/gslb/rule\s+(\S+)/metric\s+(\S+)\s*$", re.I)
+    _RE_GSLB_RULE = re.compile(r"^/c/slb/gslb/rule\s+(\S+)\s*$", re.I)
+    _RE_GSLB_NET = re.compile(r"^/c/slb/gslb/network\s+(\S+)\s*$", re.I)
 
     def __init__(self, config_text: str = "") -> None:
         self.virts: dict[str, AlteonVirtDetail] = {}
         self.groups: dict[str, AlteonGroupDetail] = {}
         self.healthchecks: dict[str, AlteonHealthCheckDetail] = {}
         self.reals: dict[str, AlteonRealDetail] = {}
+        self.gslb_rules: dict[str, AlteonGslbRuleDetail] = {}
+        self.gslb_networks: dict[str, AlteonGslbNetworkDetail] = {}
+
         if config_text:
             self.parse(config_text)
 
@@ -1019,8 +1139,143 @@ class Detail_lb_Alteon:
     def _normalize_port(val: int | str | None) -> str:
         if val is None:
             return ""
-        text = str(val).strip().lower()
-        return text.rsplit("/", 1)[-1]
+        return str(val).strip().lower().rsplit("/", 1)[-1]
+
+    @staticmethod
+    def _format_first_word_colon(raw: str) -> str:
+        text = raw.strip()
+        if not text:
+            return ""
+        parts = text.split(None, 1)
+        if len(parts) == 1:
+            return parts[0]
+        return f"{parts[0]}: {parts[1]}"
+
+    @classmethod
+    def _add_additional(cls, svc: AlteonServiceDetail, key: str, value: str) -> None:
+        clean_key = key.strip().lower()
+        clean_val = value.strip()
+        if not clean_key or not clean_val:
+            return
+        entry = (clean_key, clean_val)
+        if entry not in svc.additional:
+            svc.additional.append(entry)
+
+    def _build_hc_dict(self, hc_name: str | None) -> dict | None:
+        if not hc_name:
+            return None
+        hc = self.healthchecks.get(hc_name)
+        interval = hc.interval if hc else 5
+        retries_fail = hc.retries_fail if hc else 4
+        retries_restore = hc.retries_restore if hc else 2
+        timeout = hc.timeout if hc else 5
+        return {
+            "name": hc_name,
+            "type": hc.hc_type if hc else "",
+            "dport": hc.dport if hc else None,
+            "interval": interval,
+            "retries_fail": retries_fail,
+            "retries_restore": retries_restore,
+            "timeout": timeout,
+            "path": hc.path if hc else None,
+            "logexp": hc.logexp if hc else None,
+            "extra_lines": list(hc.extra_lines) if hc else [],
+            "timing_summary": f"{interval}/{retries_fail}/{retries_restore}/{timeout}",
+        }
+
+    @staticmethod
+    def _format_hc_metrics(hc: dict | None) -> str | None:
+        if not hc:
+            return None
+        hc_logexp = hc.get("logexp")
+        if hc_logexp:
+            return f"logexp {hc_logexp}"
+        hc_type = (hc.get("type") or "").strip()
+        hc_dport = hc.get("dport")
+        timing = hc.get("timing_summary") or "5/4/2/5"
+        type_port = (
+            f"{hc_type}/{hc_dport}"
+            if (hc_type and hc_dport is not None)
+            else (hc_type or "-")
+        )
+        line = f"{type_port} ({timing})"
+        hc_path = hc.get("path")
+        if hc_path:
+            line += f", path {hc_path}"
+        return line
+
+    def _resolve_backup_detail(
+            self,
+            backup_target: str | None,
+            rport: int | str | None,
+            pips_map: dict[str, str],
+    ) -> dict | None:
+        if not backup_target:
+            return None
+
+        # 1. Резервная группа
+        if backup_target in self.groups:
+            bgrp = self.groups[backup_target]
+            members: list[str] = []
+            for bname in bgrp.reals:
+                breal = self.reals.get(bname)
+                bip = (breal.rip if breal and breal.rip else None) or bname
+                b_str = f"{bip}:{rport}" if rport is not None else bip
+                b_pip = (
+                        pips_map.get(bname)
+                        or pips_map.get(bip)
+                        or (breal.pip if breal else None)
+                )
+                if b_pip:
+                    b_str += f" (pip: {b_pip})"
+                if breal and not breal.enabled:
+                    b_str += " | OFF"
+                members.append(b_str)
+
+            target_label = (
+                f"{backup_target} ({', '.join(members)})" if members else backup_target
+            )
+            return {
+                "kind": "group",
+                "name": backup_target,
+                "label": target_label,
+                "healthcheck": self._build_hc_dict(bgrp.health),
+            }
+
+        # 2. Отдельный real-сервер (с fallback на имя без ведущего 'r')
+        resolved_real_name = backup_target if backup_target in self.reals else None
+        if not resolved_real_name and backup_target.lower().startswith("r"):
+            candidate = backup_target[1:]
+            if candidate in self.reals:
+                resolved_real_name = candidate
+
+        if resolved_real_name:
+            breal = self.reals[resolved_real_name]
+            bip = (breal.rip if breal.rip else None) or resolved_real_name
+            b_str = f"{bip}:{rport}" if rport is not None else bip
+            b_pip = (
+                    pips_map.get(resolved_real_name)
+                    or pips_map.get(backup_target)
+                    or pips_map.get(bip)
+                    or breal.pip
+            )
+            if b_pip:
+                b_str += f" (pip: {b_pip})"
+            if not breal.enabled:
+                b_str += " | OFF"
+            return {
+                "kind": "real",
+                "name": resolved_real_name,
+                "label": b_str,
+                "healthcheck": self._build_hc_dict(breal.health),
+            }
+
+        return {
+            "kind": "unknown",
+            "name": backup_target,
+            "label": backup_target,
+            "healthcheck": None,
+        }
 
     def _get_or_create_service(
         self, virt: AlteonVirtDetail, vport_raw: str, proto: str
@@ -1031,16 +1286,109 @@ class Detail_lb_Alteon:
             if str(svc.vport) == str(vport_val) and (
                 not base_proto or not svc.protocol or svc.protocol.lower() == base_proto
             ):
+                if base_proto and not svc.protocol:
+                    svc.protocol = base_proto
                 return svc
         svc = AlteonServiceDetail(vport=vport_val, protocol=base_proto)
         virt.services.append(svc)
         return svc
+
+    def _format_gslb_hc(self, hc_name: str | None) -> str | None:
+        hc_dict = self._build_hc_dict(hc_name)
+        if not hc_dict:
+            return None
+
+        parts: list[str] = []
+        base = self._format_hc_metrics(hc_dict)
+        if base and base != "- (5/4/2/5)":
+            parts.append(base)
+
+        hc_obj = self.healthchecks.get(hc_name) if hc_name else None
+        if hc_obj and hc_obj.extra_lines:
+            parts.append("; ".join(hc_obj.extra_lines))
+
+        if not parts:
+            return hc_name
+        return " | ".join(parts) if len(parts) > 1 else parts[0]
+
+    def _find_gslb_rule_by_domain(self, domain: str) -> AlteonGslbRuleDetail | None:
+        target = domain.strip().lower()
+        for rule in self.gslb_rules.values():
+            if (rule.dname or "").strip().lower() == target:
+                return rule
+        return None
+
+    def format_gslb_lines(self, domain: str) -> str:
+        rule = self._find_gslb_rule_by_domain(domain)
+        if not rule:
+            return f"Domain: {domain}\nСтатус: не найден в конфиге"
+
+        net_ids: list[str] = []
+        sips: list[str] = []
+        targets: list[tuple[str, str | None, bool, str | None]] = []
+        seen: set[tuple[str, str]] = set()
+
+        for metric in rule.metrics:
+            for net_id in metric.networks:
+                if net_id not in net_ids:
+                    net_ids.append(net_id)
+                net = self.gslb_networks.get(net_id)
+                if not net or not net.enabled:
+                    continue
+                if net.sip and net.sip not in sips:
+                    sips.append(net.sip)
+
+                for rname, weight in net.reals:
+                    key = (net_id, rname)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    real = self.reals.get(rname)
+                    rip = real.rip if real and real.rip else rname
+                    enabled = real.enabled if real else True
+                    hc_name = real.health if real else None
+                    targets.append((rip, weight, enabled, hc_name))
+
+        total_cnt = len(targets)
+        active_cnt = sum(1 for _rip, _w, enabled, _hc in targets if enabled)
+        dns_lookup = rule.rr * len(net_ids) if net_ids else rule.rr
+
+        lines = [
+            f"Domain: {rule.dname}",
+            f"DNS lookup ({dns_lookup}/{total_cnt})",
+            f"Active Servers: ({active_cnt}/{total_cnt})",
+        ]
+        if rule.ttl is not None:
+            lines.append(f"TTL: {rule.ttl}")
+        if sips:
+            lines.append(f"SIP: {', '.join(sips)}")
+
+        for idx, (rip, weight, enabled, hc_name) in enumerate(targets, start=1):
+            rip_line = f"RIP {idx}: {rip}"
+            if weight:
+                rip_line += f" ({weight})"
+            if not enabled:
+                rip_line += " | OFF"
+            lines.append(rip_line)
+
+            hc_text = self._format_gslb_hc(hc_name)
+            if hc_text:
+                lines.append(f"RIP HC {idx}: {hc_text}")
+
+        return "\n".join(lines)
 
     def parse(self, config_text: str) -> None:
         self.virts.clear()
         self.groups.clear()
         self.healthchecks.clear()
         self.reals.clear()
+
+        self.gslb_rules.clear()
+        self.gslb_networks.clear()
+
+        current_gslb_rule: AlteonGslbRuleDetail | None = None
+        current_gslb_metric: AlteonGslbMetricDetail | None = None
+        current_gslb_net: AlteonGslbNetworkDetail | None = None
 
         current_kind: str | None = None
         current_virt: AlteonVirtDetail | None = None
@@ -1059,6 +1407,9 @@ class Detail_lb_Alteon:
                 current_svc = None
                 current_hc = None
                 current_real = None
+                current_gslb_rule = None
+                current_gslb_metric = None
+                current_gslb_net = None
 
                 if m := self._RE_HC_SUB.match(stripped):
                     hc_name, hc_type, _sub = m.group(1), m.group(2) or "", m.group(3)
@@ -1069,6 +1420,30 @@ class Detail_lb_Alteon:
                         hc.hc_type = hc_type
                     current_kind = "hc_sub"
                     current_hc = hc
+                    continue
+
+                if m := self._RE_REAL_PIP.match(stripped):
+                    rname = m.group(1)
+                    real_obj = self.reals.setdefault(rname, AlteonRealDetail(name=rname))
+                    current_kind = "real_pip"
+                    current_real = real_obj
+                    continue
+
+                if m := self._RE_VIRT_SVC_PIP.match(stripped):
+                    vname, vport_raw = m.group(1), m.group(2)
+                    proto_part = (m.group(3) or "").strip().lower()
+                    virt = self.virts.setdefault(vname, AlteonVirtDetail(name=vname))
+                    svc = self._get_or_create_service(virt, vport_raw, proto_part)
+                    current_kind = "virt_svc_pip"
+                    current_virt = virt
+                    current_svc = svc
+                    continue
+
+                if m := self._RE_REAL.match(stripped):
+                    rname = m.group(1)
+                    real_obj = self.reals.setdefault(rname, AlteonRealDetail(name=rname))
+                    current_kind = "real"
+                    current_real = real_obj
                     continue
 
                 if m := self._RE_HC.match(stripped):
@@ -1083,9 +1458,33 @@ class Detail_lb_Alteon:
                     continue
 
                 if m := self._RE_VIRT_SVC.match(stripped):
-                    vname, vport_raw, proto = m.group(1), m.group(2), m.group(3) or ""
+                    vname, vport_raw = m.group(1), m.group(2)
+                    sub_path = (m.group(3) or "").strip().lower()
+                    tail = (m.group(4) or "").strip()
+
+                    # Поддержка однострочных /c/slb/virt <name>/service <port> <proto>/<subpath> <args>
+                    proto_part = ""
+                    inline_sub = ""
+                    if sub_path:
+                        if "/" in sub_path:
+                            proto_part, inline_sub = sub_path.split("/", 1)
+                        elif sub_path in ("http", "ssl", "tcp", "https"):
+                            proto_part = sub_path
+                        else:
+                            inline_sub = sub_path
+
                     virt = self.virts.setdefault(vname, AlteonVirtDetail(name=vname))
-                    svc = self._get_or_create_service(virt, vport_raw, proto)
+                    svc = self._get_or_create_service(virt, vport_raw, proto_part)
+
+                    if inline_sub == "pbind" and tail:
+                        svc.pbind = tail
+                        self._add_additional(svc, "pbind", tail)
+                    elif inline_sub and tail:
+                        self._add_additional(svc, inline_sub, tail)
+                    elif sub_path.endswith("rcount") and tail:
+                        svc.rcount = tail
+                        self._add_additional(svc, "rcount", tail)
+
                     current_kind = "virt_svc"
                     current_virt = virt
                     current_svc = svc
@@ -1112,12 +1511,44 @@ class Detail_lb_Alteon:
                     current_real = real_obj
                     continue
 
+                if m := self._RE_GSLB_RULE_METRIC.match(stripped):
+                    rule_id, metric_id = m.group(1), m.group(2)
+                    rule = self.gslb_rules.setdefault(
+                        rule_id, AlteonGslbRuleDetail(rule_id=rule_id)
+                    )
+                    metric = AlteonGslbMetricDetail(metric_id=metric_id)
+                    rule.metrics.append(metric)
+                    current_kind = "gslb_metric"
+                    current_gslb_rule = rule
+                    current_gslb_metric = metric
+                    continue
+
+                if m := self._RE_GSLB_RULE.match(stripped):
+                    rule_id = m.group(1)
+                    rule = self.gslb_rules.setdefault(
+                        rule_id, AlteonGslbRuleDetail(rule_id=rule_id)
+                    )
+                    current_kind = "gslb_rule"
+                    current_gslb_rule = rule
+                    current_gslb_metric = None
+                    continue
+
+                if m := self._RE_GSLB_NET.match(stripped):
+                    net_id = m.group(1)
+                    net = self.gslb_networks.setdefault(
+                        net_id, AlteonGslbNetworkDetail(net_id=net_id)
+                    )
+                    current_kind = "gslb_net"
+                    current_gslb_net = net
+                    continue
+
                 continue
 
             tokens = self._split_tokens(stripped)
             if not tokens:
                 continue
             cmd = tokens[0].lower()
+            rest = stripped[len(tokens[0]):].strip()
 
             if current_kind == "virt" and current_virt is not None:
                 if cmd == "ena":
@@ -1128,24 +1559,55 @@ class Detail_lb_Alteon:
                     current_virt.vip = tokens[1]
 
             elif current_kind == "virt_svc" and current_svc is not None:
+
                 if cmd == "group" and len(tokens) >= 2:
                     current_svc.group = tokens[1]
+
                 elif cmd == "rport" and len(tokens) >= 2:
                     current_svc.rport = self._to_int_or_str(tokens[1])
                 elif cmd == "ptmout" and len(tokens) >= 2:
                     current_svc.ptmout = self._to_int_or_str(tokens[1])
-                elif cmd == "redirect" and len(tokens) >= 2:
-                    current_svc.redirect = tokens[1]
-                elif cmd == "dbind" and len(tokens) >= 2:
-                    current_svc.dbind = tokens[1]
-                elif cmd == "srvrcert" and len(tokens) >= 2:
-                    current_svc.srvrcert = " ".join(tokens[1:])
-                elif cmd == "sslpol" and len(tokens) >= 2:
-                    current_svc.sslpol = tokens[1]
-                elif cmd == "httpmod" and len(tokens) >= 2:
-                    current_svc.httpmod = tokens[1]
-                elif cmd == "xforward" and len(tokens) >= 2:
-                    current_svc.xforward = tokens[1]
+                    self._add_additional(current_svc, "ptmout", rest)
+                elif cmd == "redirect" and rest:
+                    current_svc.redirect = rest
+                    self._add_additional(current_svc, "redirect", rest)
+                elif cmd == "dbind" and rest:
+                    current_svc.dbind = rest
+                    self._add_additional(current_svc, "dbind", rest)
+                elif cmd == "srvrcert" and rest:
+                    clean_cert = re.sub(r"^cert\s+", "", rest, flags=re.I).strip()
+                    current_svc.srvrcert = clean_cert
+                    self._add_additional(current_svc, "srvrcert", clean_cert)
+                elif cmd == "sslpol" and rest:
+                    current_svc.sslpol = rest
+                    self._add_additional(current_svc, "sslpol", rest)
+                elif cmd == "httpmod" and rest:
+                    current_svc.httpmod = rest
+                    self._add_additional(current_svc, "httpmod", rest)
+                elif cmd == "xforward" and rest:
+                    current_svc.xforward = rest
+                    self._add_additional(current_svc, "xforward", rest)
+                elif cmd == "pbind" and rest:
+                    current_svc.pbind = rest
+                    self._add_additional(current_svc, "pbind", rest)
+                elif cmd == "action" and rest:
+                    current_svc.action = rest
+                    if rest.lower() != "slb":
+                        self._add_additional(current_svc, "action", rest)
+                elif cmd == "applicid" and rest:
+                    current_svc.applicid = rest
+                    self._add_additional(current_svc, "applicid", rest)
+                elif cmd == "rcount" and rest:
+                    current_svc.rcount = rest
+                    self._add_additional(current_svc, "rcount", rest)
+                elif cmd == "addr":
+                    m_ip = self._RE_IPV4.search(stripped)
+                    if m_ip and not current_svc.pip:
+                        current_svc.pip = m_ip.group(0)
+                elif cmd == "mode":
+                    pass
+                elif rest:
+                    self._add_additional(current_svc, cmd, rest)
 
             elif current_kind == "group" and current_group is not None:
                 if cmd == "metric" and len(tokens) >= 2:
@@ -1164,6 +1626,25 @@ class Detail_lb_Alteon:
                     current_real.enabled = False
                 elif cmd == "rip" and len(tokens) >= 2:
                     current_real.rip = tokens[1]
+                elif cmd == "health" and len(tokens) >= 2:
+                    current_real.health = tokens[1]
+
+            elif current_kind == "real_pip" and current_real is not None:
+                if cmd == "addr":
+                    m_ip = self._RE_IPV4.search(stripped)
+                    if m_ip:
+                        current_real.pip = m_ip.group(0)
+
+            elif current_kind == "virt_svc_pip" and current_svc is not None:
+                if cmd == "addr":
+                    m_ip = self._RE_IPV4.search(stripped)
+                    if m_ip:
+                        current_svc.pip = m_ip.group(0)
+
+            # elif cmd in ("mode", "addr"):
+            #     pass
+            # elif rest:
+            #     self._add_additional(current_svc, cmd, rest)
 
             elif current_kind in ("hc", "hc_sub") and current_hc is not None:
                 if cmd == "dport" and len(tokens) >= 2:
@@ -1176,8 +1657,47 @@ class Detail_lb_Alteon:
                     current_hc.retries_restore = int(tokens[1])
                 elif cmd == "timeout" and len(tokens) >= 2 and tokens[1].isdigit():
                     current_hc.timeout = int(tokens[1])
-                elif cmd == "path" and len(tokens) >= 2:
-                    current_hc.path = tokens[1]
+                elif cmd == "path" and rest:
+                    current_hc.path = rest
+                elif cmd == "logexp" and rest:
+                    current_hc.logexp = rest
+                elif rest:
+                    current_hc.extra_lines.append(self._format_first_word_colon(stripped))
+
+            elif current_kind == "gslb_rule" and current_gslb_rule is not None:
+                if cmd == "ena":
+                    current_gslb_rule.enabled = True
+                elif cmd == "dis":
+                    current_gslb_rule.enabled = False
+                elif cmd == "ttl" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_gslb_rule.ttl = int(tokens[1])
+                elif cmd == "rr" and len(tokens) >= 2 and tokens[1].isdigit():
+                    current_gslb_rule.rr = int(tokens[1])
+                elif cmd == "dname":
+                    m_dname = re.match(r'^dname\s+"([^"]+)"\s*$', stripped, flags=re.I) or re.match(
+                        r"^dname\s+(\S+)\s*$", stripped, flags=re.I
+                    )
+                    if m_dname:
+                        current_gslb_rule.dname = m_dname.group(1).strip()
+
+            elif current_kind == "gslb_metric" and current_gslb_metric is not None:
+                if cmd == "gmetric" and len(tokens) >= 2:
+                    current_gslb_metric.gmetric = tokens[1]
+                elif cmd == "addnet" and len(tokens) >= 2 and tokens[1] not in current_gslb_metric.networks:
+                    current_gslb_metric.networks.append(tokens[1])
+
+            elif current_kind == "gslb_net" and current_gslb_net is not None:
+                if cmd == "ena":
+                    current_gslb_net.enabled = True
+                elif cmd == "dis":
+                    current_gslb_net.enabled = False
+                elif cmd == "sip" and len(tokens) >= 2:
+                    current_gslb_net.sip = tokens[1]
+                elif cmd == "addreal" and len(tokens) >= 2:
+                    rname = tokens[1]
+                    weight = tokens[2] if len(tokens) >= 3 else None
+                    current_gslb_net.reals.append((rname, weight))
+
 
     def _find_virt(self, virt_name: str) -> tuple[str | None, AlteonVirtDetail | None]:
         if virt_name in self.virts:
@@ -1219,12 +1739,15 @@ class Detail_lb_Alteon:
                     "retries_restore": retries_restore,
                     "timeout": timeout,
                     "path": hc.path if hc else None,
+                    "logexp": hc.logexp if hc else None,
+                    "extra_lines": list(hc.extra_lines) if hc else [],
                     "timing_summary": f"{interval}/{retries_fail}/{retries_restore}/{timeout}",
                 }
 
             services_out.append({
                 "vport": svc.vport,
                 "protocol": svc.protocol,
+                "pip": svc.pip,
                 "rport": svc.rport,
                 "group": svc.group,
                 "metric": grp.metric if grp else None,
@@ -1237,6 +1760,11 @@ class Detail_lb_Alteon:
                 "sslpol": svc.sslpol,
                 "httpmod": svc.httpmod,
                 "xforward": svc.xforward,
+                "pbind": svc.pbind,
+                "action": svc.action,
+                "applicid": svc.applicid,
+                "rcount": svc.rcount,
+                "additional": list(svc.additional),
                 "healthcheck": hc_dict,
             })
 
@@ -1271,50 +1799,93 @@ class Detail_lb_Alteon:
             else (detail.get("vip") or "-")
         )
 
+        svc_pip = svc.get("pip")
+        vip_str = (
+            f"{detail['vip']}:{svc_vport}"
+            if detail.get("vip") and svc_vport is not None
+            else (detail.get("vip") or "-")
+        )
+        if svc_pip and detail.get("vip"):
+            vip_str = f"{vip_str} (PIP: {svc_pip})"
+
         grp_name = svc.get("group") or "-"
-        hc = svc.get("healthcheck") or {}
-        timing = hc.get("timing_summary") or "5/4/2/5"
         metric = svc.get("metric") or "-"
-        proto = svc.get("protocol") or "-"
+        hc = svc.get("healthcheck") or {}
+        hc_name = hc.get("name") or "-"
         status_suffix = "" if detail.get("enabled", True) else " | DISABLED"
 
         lines = [
             f"Name: {detail['virt_name']}{status_suffix}",
             f"VIP: {vip_str}",
-            f"Group: {grp_name} ({proto}: {metric} {timing})",
-            f"Healthcheck Group: {hc.get('name') or '-'}",
+            f"Group: {grp_name}",
+            f"Healthcheck Group: {hc_name} ({metric})",
         ]
+
+        if hc:
+            hc_type = (hc.get("type") or "").strip()
+            hc_dport = hc.get("dport")
+            timing = hc.get("timing_summary") or "5/4/2/5"
+            hc_path = hc.get("path")
+            hc_logexp = hc.get("logexp")
+
+            if hc_logexp:
+                lines.append(f"Healthcheck Metrics: logexp {hc_logexp}")
+            else:
+                type_port = f"{hc_type}/{hc_dport}" if (hc_type and hc_dport is not None) else (hc_type or "-")
+                hc_line = f"Healthcheck Metrics: {type_port} ({timing})"
+                if hc_path:
+                    hc_line += f", path {hc_path}"
+                lines.append(hc_line)
 
         rport = svc.get("rport")
         for idx, rname in enumerate(svc.get("reals") or [], start=1):
             real_obj = self.reals.get(rname)
             ip_val = (real_obj.rip if real_obj and real_obj.rip else None) or rname
             rip_str = f"{ip_val}:{rport}" if rport is not None else ip_val
-            pip_val = pips_map.get(rname) or pips_map.get(ip_val)
+            pip_val = (
+                    pips_map.get(rname)
+                    or pips_map.get(ip_val)
+                    or (real_obj.pip if real_obj else None)
+            )
             if pip_val:
-                rip_str += f" ({pip_val})"
+                rip_str += f" (pip: {pip_val})"
             if real_obj and not real_obj.enabled:
                 rip_str += " | OFF"
             lines.append(f"RIP {idx}: {rip_str}")
 
+        backup_detail = self._resolve_backup_detail(
+            svc.get("backup"),
+            rport=svc.get("rport"),
+            pips_map=pips_map,
+        )
+        if backup_detail:
+            lines.append(f"Backup Server/Groups: {backup_detail['label']}")
+            backup_hc_info = self._format_hc_metrics(backup_detail.get("healthcheck"))
+            if backup_hc_info:
+                lines.append(f"Backup Healthcheck Metrics: {backup_hc_info}")
+
+
+        additional = svc.get("additional") or []
+        if additional:
+            for key, val in additional:
+                lines.append(f"{key}: {val}")
+
+
         return "\n".join(lines)
 
     def get_details(
-        self,
-        line_num: int = 1,
-        virt_name: str | None = None,
-        vport: int | str | None = None,
+            self,
+            line_num: int = 1,
+            virt_name: str | None = None,
+            vport: int | str | None = None,
+            real_pips: dict[str, str] | None = None,
     ) -> str:
         if virt_name:
             matched_name, virt_obj = self._find_virt(virt_name)
-            if not virt_obj or not matched_name:
-                return f"Виртуальный сервер '{virt_name}' не найден в конфиге."
-            return self.format_lines(matched_name, vport=vport)
+            if virt_obj and matched_name:
+                return self.format_lines(matched_name, vport=vport, real_pips=real_pips)
 
-        virt_names = [
-            name for name, obj in self.virts.items() if getattr(obj, "enabled", True)
-        ] or list(self.virts.keys())
-        if not virt_names:
-            return "Виртуальные серверы в конфиге не найдены."
-        idx = max(0, min(line_num - 1, len(virt_names) - 1))
-        return self.format_lines(virt_names[idx], vport=vport)
+            if self._find_gslb_rule_by_domain(virt_name) is not None:
+                return self.format_gslb_lines(virt_name)
+
+            return f"Виртуальный сервер '{virt_name}' не найден в конфиге."
