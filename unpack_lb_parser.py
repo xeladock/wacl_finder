@@ -92,7 +92,7 @@ class Alteon_LB_Parser:
         self.reals: dict[str, AlteonReal] = {}
         self.gslb_rules: dict[str, AlteonGslbRule] = {}
         self.gslb_networks: dict[str, AlteonGslbNetwork] = {}
-        print("class")
+        # print("class")
         if config_text:
             self.parse(config_text)
 
@@ -598,6 +598,7 @@ class CitrixLbVserver:
     vip: str | None = None
     vport: int | str | None = None
     enabled: bool = True
+    backup_vserver: str | None = None
     services: list[str] = field(default_factory=list)
 
 
@@ -634,6 +635,7 @@ class Citrix_LB_Parser:
         self.services: dict[str, CitrixService] = {}
         self.servers: dict[str, CitrixServer] = {}
         self.snips: list[CitrixSnip] = []
+        self.vservers_by_name: dict[str, CitrixLbVserver] = {}
         self.gslb_vservers: dict[str, CitrixGslbVserver] = {}
         self.gslb_services: dict[str, CitrixGslbService] = {}
 
@@ -765,6 +767,7 @@ class Citrix_LB_Parser:
                     int(vport_raw) if vport_raw.isdigit() else (vport_raw or None)
                 )
                 enabled = not self._has_disabled_state(tokens)
+                backup_vs = self._get_flag_value(tokens, "-backupVServer")
 
                 vs = CitrixLbVserver(
                     full_name=vs_name,
@@ -772,9 +775,11 @@ class Citrix_LB_Parser:
                     vip=vip,
                     vport=vport,
                     enabled=enabled,
+                    backup_vserver=backup_vs,
                 )
                 self.vservers.append(vs)
                 vserver_by_name[vs_name] = vs
+                self.vservers_by_name[vs_name] = vs
 
             # bind lb vserver "<vs_name>" <svc_name>
             elif tokens[:3] == ["bind", "lb", "vserver"] and len(tokens) >= 5:
@@ -883,6 +888,31 @@ class Citrix_LB_Parser:
             total_count = len(reals_data)
             rport_value = rports[0] if len(rports) == 1 else (", ".join(rports) if rports else None)
 
+            backup_vs_name = vs.backup_vserver
+            backup_vs = (
+                self.vservers_by_name.get(backup_vs_name)
+                if backup_vs_name
+                else None
+            )
+            backup_vip = backup_vs.vip if backup_vs else None
+            backup_snip = (
+                self._find_snip_for_rip(backup_vip) or matched_snip
+                if backup_vip
+                else None
+            )
+            backup_reals: list[dict] = []
+            if backup_vs_name or backup_vip:
+                backup_reals.append({
+                    "name": backup_vs_name,
+                    "rip": backup_vip,
+                    "snip": backup_snip,
+                    "enabled": backup_vs.enabled if backup_vs else True,
+                })
+
+            pip_list = [matched_snip] if matched_snip else []
+            if backup_snip and backup_snip not in pip_list:
+                pip_list.append(backup_snip)
+
             yield {
                 "device": self.device_name,
                 "vendor": "Citrix ADC",
@@ -897,8 +927,12 @@ class Citrix_LB_Parser:
                 "active_reals_count": active_count,
                 "total_reals_count": total_count,
                 "reals": reals_data,
+                "backup": backup_vs_name,
+                "backup_vip": backup_vip,
+                "backup_snip": backup_snip,
+                "backup_reals": backup_reals,
                 "rip_list": [r["rip"] for r in reals_data if r["rip"]],
-                "pip_list": [matched_snip] if matched_snip else [],
+                "pip_list": pip_list,
             }
 
     def iter_active_gslb_bindings(self) -> Iterable[dict]:
@@ -1095,6 +1129,9 @@ class Detail_lb_Alteon:
     """Извлекает детальную информацию по LB-балансировкам из конфига Radware Alteon."""
 
     _RE_VIRT = re.compile(r"^/c/slb/virt\s+(\S+)\s*$", re.I)
+    # _RE_VIRT_SVC = re.compile(
+    #     r"^/c/slb/virt\s+(\S+)/service\s+(\S+?)(?:/(\S+))?(?:\s+(.+))?$", re.I
+    # )
     _RE_VIRT_SVC = re.compile(
         r"^/c/slb/virt\s+(\S+)/service\s+(\S+?)(?:/(\S+))?(?:\s+(.+))?$", re.I
     )
@@ -1382,9 +1419,12 @@ class Detail_lb_Alteon:
         self.groups.clear()
         self.healthchecks.clear()
         self.reals.clear()
+        # self.vservers_by_name.clear()
 
         self.gslb_rules.clear()
         self.gslb_networks.clear()
+
+
 
         current_gslb_rule: AlteonGslbRuleDetail | None = None
         current_gslb_metric: AlteonGslbMetricDetail | None = None
@@ -1396,6 +1436,8 @@ class Detail_lb_Alteon:
         current_group: AlteonGroupDetail | None = None
         current_hc: AlteonHealthCheckDetail | None = None
         current_real: AlteonRealDetail | None = None
+
+
 
         for raw_line in config_text.splitlines():
             stripped = raw_line.strip()
@@ -1457,33 +1499,41 @@ class Detail_lb_Alteon:
                     current_hc = hc
                     continue
 
+                import re
+
                 if m := self._RE_VIRT_SVC.match(stripped):
                     vname, vport_raw = m.group(1), m.group(2)
                     sub_path = (m.group(3) or "").strip().lower()
                     tail = (m.group(4) or "").strip()
 
-                    # Поддержка однострочных /c/slb/virt <name>/service <port> <proto>/<subpath> <args>
-                    proto_part = ""
+                    proto_part = sub_path
                     inline_sub = ""
-                    if sub_path:
-                        if "/" in sub_path:
-                            proto_part, inline_sub = sub_path.split("/", 1)
-                        elif sub_path in ("http", "ssl", "tcp", "https"):
-                            proto_part = sub_path
-                        else:
-                            inline_sub = sub_path
+                    pbind_val = ""
+
+                    if "/" in sub_path:
+                        proto_part, inline_sub = sub_path.split("/", 1)
+                        if inline_sub == "pbind":
+                            pbind_val = tail
+
+                    if not pbind_val and tail:
+                        m_inline = re.match(
+                            r"^(?:([a-z0-9_-]+)/)?pbind(?:\s+(.+))?$",
+                            tail,
+                            re.I,
+                        )
+                        if m_inline:
+                            if m_inline.group(1) and not proto_part:
+                                proto_part = m_inline.group(1).lower()
+                            inline_sub = "pbind"
+                            pbind_val = (m_inline.group(2) or "").strip()
+                            tail = ""
 
                     virt = self.virts.setdefault(vname, AlteonVirtDetail(name=vname))
                     svc = self._get_or_create_service(virt, vport_raw, proto_part)
 
-                    if inline_sub == "pbind" and tail:
-                        svc.pbind = tail
-                        self._add_additional(svc, "pbind", tail)
-                    elif inline_sub and tail:
-                        self._add_additional(svc, inline_sub, tail)
-                    elif sub_path.endswith("rcount") and tail:
-                        svc.rcount = tail
-                        self._add_additional(svc, "rcount", tail)
+                    if inline_sub == "pbind" and pbind_val:
+                        svc.pbind = pbind_val
+                        self._add_additional(svc, "pbind", pbind_val)
 
                     current_kind = "virt_svc"
                     current_virt = virt
@@ -1588,8 +1638,10 @@ class Detail_lb_Alteon:
                     current_svc.xforward = rest
                     self._add_additional(current_svc, "xforward", rest)
                 elif cmd == "pbind" and rest:
-                    current_svc.pbind = rest
-                    self._add_additional(current_svc, "pbind", rest)
+                    clean_pbind = rest.split("//", 1)[0].strip()
+                    if clean_pbind:
+                        current_svc.pbind = clean_pbind
+                        self._add_additional(current_svc, "pbind", clean_pbind)
                 elif cmd == "action" and rest:
                     current_svc.action = rest
                     if rest.lower() != "slb":
@@ -1715,6 +1767,8 @@ class Detail_lb_Alteon:
         if not virt or not matched_name:
             return None
 
+
+
         target_port = self._normalize_port(vport)
         services_out: list[dict] = []
         for svc in virt.services:
@@ -1767,7 +1821,9 @@ class Detail_lb_Alteon:
                 "additional": list(svc.additional),
                 "healthcheck": hc_dict,
             })
-
+        # d = Detail_lb_Alteon.get_virt_detail("argus_vs", vport=443)
+        # print(d["services"][0]["pbind"])
+        # print(d["services"][0]["additional"])
         return {
             "vendor": "Radware Alteon",
             "virt_name": virt.name,
@@ -1868,6 +1924,9 @@ class Detail_lb_Alteon:
         additional = svc.get("additional") or []
         if additional:
             for key, val in additional:
+                print(key)
+                if key == "pbind":
+                    print(key, val)
                 lines.append(f"{key}: {val}")
 
 

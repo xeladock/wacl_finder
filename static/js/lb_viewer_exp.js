@@ -193,6 +193,6 @@ document.addEventListener("DOMContentLoaded", async () => {
             : await resp.text();
         renderDetailData(data);
     } catch (err) {
-        renderDetailData(`Ошибка загрузки деталей: ${err.message}`);
+        renderDetailData(`Ошибка: ${err.message}`);
     }
 });

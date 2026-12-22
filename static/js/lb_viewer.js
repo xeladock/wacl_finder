@@ -118,7 +118,7 @@ async function performLBSearch() {
 
         const rules = Array.isArray(data.rules) ? data.rules : [];
         if (rules.length === 0) {
-            resultsContent.innerHTML = "<div><i>Трансляций не найдено.</i></div>";
+            resultsContent.innerHTML = "<div><i>Балансировок не найдено.</i></div>";
             return;
         }
 
@@ -250,7 +250,7 @@ resultsContentEl?.addEventListener("click", (event) => {
 
     detailWindow = window.open(
         `/api/lb/lb_viewer_exp.html?${qs.toString()}`,
-        "LbNatExpViewerWindow",
+        "LbExpViewerWindow",
         `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes,status=no,toolbar=no,menubar=no`
     );
     detailWindow?.focus();

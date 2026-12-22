@@ -64,9 +64,13 @@ async def get_lb_rule_detail(
         raise HTTPException(status_code=500, detail=f"Ошибка чтения конфига: {str(e)}")
 
     parser_cls = parser_table.get(vendor)
+
+
     if not parser_cls:
         raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")
-
+    for line in config_text.splitlines():
+        if "argus_vs" in line and "pbind" in line:
+            print("FOUND:", line)
     parser = parser_cls(config_text)
     if hasattr(parser, "get_details"):
         try:

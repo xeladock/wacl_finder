@@ -52,12 +52,22 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
     active_cnt = rec.get("active_reals_count", 0)
     total_cnt = rec.get("total_reals_count", 0)
 
-    vip_line = f"vip: {vip} ({aux_label}: {vip_addr_aux})" if vip_addr_aux else f"vip: {vip}"
+    vip_line = (
+        f"vip: {vip}"
+        if is_citrix
+        else (f"vip: {vip} ({aux_label}: {vip_addr_aux})" if vip_addr_aux else f"vip: {vip}")
+    )
+
     lines = [
         vip_line,
         f"vip port: {proto}/{vport}",
         f"group name: {group_name} | серверов ({active_cnt}/{total_cnt})",
     ]
+    backup_vip = rec.get("backup_vip")
+    backup_snip = rec.get("backup_snip")
+    backup_name = rec.get("backup")
+
+
 
     if rport is not None and str(rport) != "":
         lines.append(f"rip port: {rport}")
@@ -79,19 +89,29 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
         lines.append(f"backup group: {backup_group}")
         for idx, b in enumerate(backup_reals, start=1):
             b_rip = b.get("rip") or "-"
-            b_pip = b.get("pip")
-            line = f"backup {idx}: {b_rip} (pip: {b_pip})" if b_pip else f"backup {idx}: {b_rip}"
+            b_aux = b.get("snip") if is_citrix else b.get("pip")
+            line = f"backup {idx}: {b_rip} ({aux_label}: {b_aux})" if b_aux else f"backup {idx}: {b_rip}"
             if not b.get("enabled", True):
                 line += " | OFF"
             lines.append(line)
     elif backup_reals:
         b = backup_reals[0]
-        b_rip = b.get("rip") or "-"
-        b_pip = b.get("pip")
-        line = f"backup: {b_rip} (pip: {b_pip})" if b_pip else f"backup: {b_rip}"
+        b_rip = b.get("rip") or backup_vip or b.get("name") or "-"
+        b_aux = (b.get("snip") if is_citrix else b.get("pip")) or (backup_snip if is_citrix else None)
+        line = f"backup: {b_rip} ({aux_label}: {b_aux})" if b_aux else f"backup: {b_rip}"
         if not b.get("enabled", True):
             line += " | OFF"
         lines.append(line)
+    elif backup_vip:
+        line = f"backup: {backup_vip}"
+        if backup_snip:
+            line += f" ({aux_label}: {backup_snip})"
+        lines.append(line)
+    elif backup_name:
+        lines.append(f"backup: {backup_name}")
+    # d = Detail_lb_Alteon.get_virt_detail("argus_vs", vport=443)
+    # print(d["services"][0]["pbind"])
+    # print(d["services"][0]["additional"])
 
     return {
         "line_number": index,
@@ -101,6 +121,31 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
         "raw": rec,
     }
 
+from collections import defaultdict
+
+
+def group_lb_items_by_name(items: list[dict], *, renumber: bool = False) -> list[dict]:
+    buckets: dict[str, list[dict]] = defaultdict(list)
+
+    for item in items:
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else item
+        name = (
+            raw.get("virt_name")
+            or raw.get("dname")
+            or item.get("virt_name")
+            or ""
+        ).strip()
+        buckets[name].append(item)
+
+    grouped: list[dict] = []
+    for bucket in buckets.values():
+        grouped.extend(bucket)
+
+    if renumber:
+        for idx, item in enumerate(grouped, start=1):
+            item["line_number"] = idx
+
+    return grouped
 
 def _format_gslb_rule(rec: dict, index: int) -> dict:
     dname = rec.get("dname") or "-"
@@ -139,7 +184,6 @@ def _format_gslb_rule(rec: dict, index: int) -> dict:
 
 def run_lb_search(device: str, query: str = "") -> dict:
     file_path, vendor, parser_class = resolve_device_parser(device)
-    print(file_path)
 
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -163,12 +207,33 @@ def run_lb_search(device: str, query: str = "") -> dict:
         elif q.isdigit():
             slb_records = parser.search(port=int(q))
         else:
-            slb_records = parser.search(vip=q)
-            if not slb_records:
-                slb_records = parser.search(rip=q)
-            if not slb_records:
-                slb_records = parser.search(pip=q)
+            seen_keys: set[tuple] = set()
+            merged: list[dict] = []
 
+            def _add_records(recs: list[dict]) -> None:
+                for r in recs:
+                    key = (
+                        r.get("vendor"),
+                        r.get("virt_name"),
+                        r.get("vip"),
+                        r.get("vport"),
+                        r.get("group"),
+                    )
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        merged.append(r)
+
+            _add_records(parser.search(vip=q))
+            _add_records(parser.search(rip=q))
+            _add_records(parser.search(pip=q))
+
+            q_low = q.lower()
+            _add_records([
+                rec for rec in parser.iter_active_bindings()
+                if (rec.get("backup_vip") or "").lower() == q_low
+                   or (rec.get("backup") or "").lower() == q_low
+            ])
+            slb_records = merged
             if hasattr(parser, "iter_active_gslb_bindings"):
                 q_low = q.lower()
                 for rec in parser.iter_active_gslb_bindings():
@@ -177,6 +242,9 @@ def run_lb_search(device: str, query: str = "") -> dict:
                     rip_match = q in (rec.get("rip_list") or [])
                     if dname_match or dom_match or rip_match:
                         gslb_records.append(rec)
+
+        slb_records = group_lb_items_by_name(slb_records, renumber=False)
+        gslb_records = group_lb_items_by_name(gslb_records, renumber=False)
 
         rules: list[dict] = []
         for rec in slb_records:
