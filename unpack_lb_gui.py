@@ -7,10 +7,11 @@ from pydantic import BaseModel
 
 from unpack_group_core import find_device_config
 from unpack_lb_core import run_lb_search
-from unpack_lb_parser import Detail_lb_Alteon
+from unpack_lb_parser import (Detail_lb_Alteon, Detail_lb_Citrix)
 
 parser_table = {
     "AlteonOS": Detail_lb_Alteon,
+    "Citrix MPX": Detail_lb_Citrix,
 }
 
 
@@ -63,19 +64,22 @@ async def get_lb_rule_detail(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка чтения конфига: {str(e)}")
 
-    parser_cls = parser_table.get(vendor)
+    # parser_cls = parser_table.get(vendor)
 
 
-    if not parser_cls:
-        raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")
-    for line in config_text.splitlines():
-        if "argus_vs" in line and "pbind" in line:
-            print("FOUND:", line)
-    parser = parser_cls(config_text)
-    if hasattr(parser, "get_details"):
-        try:
-            return parser.get_details(line_num, virt_name=virt, vport=vport)
-        except TypeError:
-            return parser.get_details(line_num)
+    # if not parser_cls:
+    #     raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")
+    # for line in config_text.splitlines():
+    #     if "argus_vs" in line and "pbind" in line:
+    #         print("FOUND:", line)
+    try:
+        parser = parser_table.get(vendor)(config_text)
+    except:  raise HTTPException(status_code=400, detail=f"Вендор не является балансировщиком.")
 
-    raise HTTPException(status_code=500, detail="Парсер не поддерживает get_details")
+    # if hasattr(parser, "get_details"):
+    #     try:
+    return parser.get_details(line_num, virt_name=virt, vport=vport)
+        # except TypeError:
+        #     return parser.get_details(line_num)
+
+    # raise HTTPException(status_code=500, detail="Парсер не поддерживает get_details")

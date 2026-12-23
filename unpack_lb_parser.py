@@ -5,7 +5,10 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
+# from __future__ import annotations
 
+# from dataclasses import dataclass
+# from typing import Iterable
 
 @dataclass
 class AlteonGslbMetric:
@@ -405,10 +408,10 @@ class Alteon_LB_Parser:
                 "targets": targets,
                 "rip_list": rip_list,
             }
-        with_dname = [r for r in self.gslb_rules.values() if r.dname]
-        print("[GSLB DEBUG] rules with non-empty dname:", len(with_dname), flush=True)
-        for r in with_dname[:5]:
-            print("[GSLB DEBUG] dname rule:", r.rule_id, repr(r.dname), flush=True)
+        # with_dname = [r for r in self.gslb_rules.values() if r.dname]
+        # print("[GSLB DEBUG] rules with non-empty dname:", len(with_dname), flush=True)
+        # for r in with_dname[:5]:
+        #     print("[GSLB DEBUG] dname rule:", r.rule_id, repr(r.dname), flush=True)
     def _build_record(
             self,
             virt: AlteonVirt,
@@ -600,6 +603,9 @@ class CitrixLbVserver:
     enabled: bool = True
     backup_vserver: str | None = None
     services: list[str] = field(default_factory=list)
+    persistence_type: str | None = None
+    certkeys: list[str] = field(default_factory=list)
+    additional: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -723,6 +729,7 @@ class Citrix_LB_Parser:
         vserver_by_name: dict[str, CitrixLbVserver] = {}
 
         for tokens in self._iter_commands(config_text):
+            pending_certs: dict[str, list[str]] = {}
             if len(tokens) < 3:
                 continue
 
@@ -768,7 +775,10 @@ class Citrix_LB_Parser:
                 )
                 enabled = not self._has_disabled_state(tokens)
                 backup_vs = self._get_flag_value(tokens, "-backupVServer")
-
+                # persistence_type = self._get_flag_value(tokens, "-persistenceType")
+                persistence_type = self._get_flag_value(tokens, "-persistenceType")
+                if persistence_type and persistence_type.strip().upper() == "NONE":
+                    persistence_type = None
                 vs = CitrixLbVserver(
                     full_name=vs_name,
                     protocol=proto,
@@ -776,10 +786,53 @@ class Citrix_LB_Parser:
                     vport=vport,
                     enabled=enabled,
                     backup_vserver=backup_vs,
+                    persistence_type=persistence_type,
                 )
+                if persistence_type:
+                    vs.additional.append(("persistenceType", persistence_type))
+                for cert in pending_certs.pop(vs_name, []):
+                    if cert not in vs.certkeys:
+                        vs.certkeys.append(cert)
+                        vs.additional.append(("certkeyName", cert))
+
                 self.vservers.append(vs)
                 vserver_by_name[vs_name] = vs
                 self.vservers_by_name[vs_name] = vs
+            elif tokens[:3] == ["bind", "ssl", "vserver"] and len(tokens) >= 5:
+                vs_name = tokens[3]
+                cert_name = self._get_flag_value(tokens, "-certkeyName")
+                if cert_name:
+                    vs = vserver_by_name.get(vs_name)
+                    if vs is not None:
+                        if cert_name not in vs.certkeys:
+                            vs.certkeys.append(cert_name)
+                        entry = ("certkeyName", cert_name)
+                        if entry not in vs.additional:
+                            vs.additional.append(entry)
+                    else:
+                        pending_certs.setdefault(vs_name, []).append(cert_name)
+            # elif tokens[:3] == ["add", "lb", "vserver"] and len(tokens) >= 6:
+            #     vs_name = tokens[3]
+            #     proto = tokens[4].lower()
+            #     vip = tokens[5]
+            #     vport_raw = tokens[6] if len(tokens) >= 7 else ""
+            #     vport: int | str | None = (
+            #         int(vport_raw) if vport_raw.isdigit() else (vport_raw or None)
+            #     )
+            #     enabled = not self._has_disabled_state(tokens)
+            #     backup_vs = self._get_flag_value(tokens, "-backupVServer")
+            #
+            #     vs = CitrixLbVserver(
+            #         full_name=vs_name,
+            #         protocol=proto,
+            #         vip=vip,
+            #         vport=vport,
+            #         enabled=enabled,
+            #         backup_vserver=backup_vs,
+            #     )
+            #     self.vservers.append(vs)
+            #     vserver_by_name[vs_name] = vs
+            #     self.vservers_by_name[vs_name] = vs
 
             # bind lb vserver "<vs_name>" <svc_name>
             elif tokens[:3] == ["bind", "lb", "vserver"] and len(tokens) >= 5:
@@ -936,7 +989,7 @@ class Citrix_LB_Parser:
             }
 
     def iter_active_gslb_bindings(self) -> Iterable[dict]:
-        print("gslb")
+        # print("gslb")
 
         """Возвращает активные GSLB vserver Citrix ADC, отсортированные по -order."""
         for vs in self.gslb_vservers.values():
@@ -1865,7 +1918,7 @@ class Detail_lb_Alteon:
             vip_str = f"{vip_str} (PIP: {svc_pip})"
 
         grp_name = svc.get("group") or "-"
-        metric = svc.get("metric") or "-"
+        metric = svc.get("metric") or "leastcon"
         hc = svc.get("healthcheck") or {}
         hc_name = hc.get("name") or "-"
         status_suffix = "" if detail.get("enabled", True) else " | DISABLED"
@@ -1924,10 +1977,10 @@ class Detail_lb_Alteon:
         additional = svc.get("additional") or []
         if additional:
             for key, val in additional:
-                print(key)
+                # print(key)
                 if key == "pbind":
-                    print(key, val)
-                lines.append(f"{key}: {val}")
+                    # print(key, val)
+                    lines.append(f"{key}: {val}")
 
 
         return "\n".join(lines)
@@ -1948,3 +2001,241 @@ class Detail_lb_Alteon:
                 return self.format_gslb_lines(virt_name)
 
             return f"Виртуальный сервер '{virt_name}' не найден в конфиге."
+
+
+# citrix Detail
+
+
+
+
+@dataclass
+class CitrixVserverDetail:
+    virt_name: str
+    full_name: str
+    group: str
+    vip: str | None
+    vport: int | str | None
+    protocol: str
+    enabled: bool
+    rport: int | str | None
+    snip: str | None
+    reals: list[dict]
+    backup: str | None
+    backup_vip: str | None
+    backup_vport: int | str | None
+    persistence_type: str | None
+    certkeys: list[str]
+    additional: list[tuple[str, str]]
+
+
+class Detail_lb_Citrix:
+    """Формирует детальные карточки LB/GSLB vserver для Citrix ADC / NetScaler."""
+
+    def __init__(
+        self,
+        config_text: str = "",
+        device_name: str = "",
+        parser: Citrix_LB_Parser | None = None,
+    ) -> None:
+        self.device_name = device_name
+        if parser is not None:
+            self.parser = parser
+            if device_name and not self.parser.device_name:
+                self.parser.device_name = device_name
+        else:
+            self.parser = Citrix_LB_Parser(config_text=config_text, device_name=device_name)
+
+
+    def parse(self, config_text: str) -> None:
+        self.parser.parse(config_text)
+
+    @staticmethod
+    def _norm_port(val: int | str | None) -> str:
+        if val is None:
+            return ""
+        return str(val).strip().lower().rsplit("/", 1)[-1]
+
+    def _find_vserver(
+            self, virt_name: str, vport: int | str | None = None
+    ) -> CitrixLbVserver | None:
+        p = self.parser
+        target = re.sub(r"\s+\(\d+\)$", "", virt_name.strip().strip('"')).lower()
+        # target = virt_name.strip().strip('"').lower()
+        target_port = self._norm_port(vport)
+
+        candidates = []
+        for vs in p.vservers:
+            full = vs.full_name.strip().strip('"').lower()
+            grp = p._extract_group_name(vs.full_name).strip().lower()  # [cite: 2]
+            virt = p._extract_virt_name(vs.full_name).strip().lower()  # [cite: 2]
+            if target in (full, grp, virt) or full.startswith(target + ":"):
+                candidates.append(vs)
+
+        if not candidates:
+            return None
+        if target_port:
+            for vs in candidates:
+                if self._norm_port(vs.vport) == target_port:
+                    return vs
+        return candidates[0]
+
+    def get_vserver_detail(
+        self, virt_name: str, vport: int | str | None = None
+    ) -> dict | None:
+        p = self.parser
+        vs = self._find_vserver(virt_name, vport=vport)
+        # vs = self._find_vserver(virt_name)
+        # matches = [
+        #     (v.full_name, v.vip, v.vport, v.protocol)
+        #     for v in p.vservers
+        #     if "sz-test1" in v.full_name.lower() or v.vip == "10.160.16.172"
+        # ]
+        # print("DBG CANDIDATES:", matches)
+        # print("DBG CITRIX:", len(p.vservers), [v.full_name for v in p.vservers[:5]], "q=", repr(virt_name), "vport=",
+        #       repr(vport))
+        # if persistence_type and persistence_type.strip().upper() == "NONE":
+        #     persistence_type = None
+        if not vs:
+            return None
+        if vport is not None and str(vs.vport) != str(vport):
+            return None
+
+        reals_out: list[dict] = []
+        rports: list[str] = []
+        matched_snip: str | None = None
+
+        for svc_name in vs.services:
+            svc = p.services.get(svc_name)
+            if not svc:
+                continue
+            if svc.rport is not None and str(svc.rport) not in rports:
+                rports.append(str(svc.rport))
+
+            srv = p.servers.get(svc.server_name) if svc.server_name else None
+            rip = srv.rip if srv else None
+            snip = p._find_snip_for_rip(rip)
+            if snip and not matched_snip:
+                matched_snip = snip
+
+            reals_out.append({
+                "name": svc.server_name or svc_name,
+                "service_name": svc_name,
+                "rip": rip,
+                "rport": svc.rport,
+                "snip": snip,
+                "enabled": (srv.enabled if srv else True) and svc.enabled,
+            })
+
+        backup_vs = (
+            p.vservers_by_name.get(vs.backup_vserver)
+            if vs.backup_vserver
+            else None
+        )
+        backup_vip = backup_vs.vip if backup_vs else None
+        backup_snip = (
+            p._find_snip_for_rip(backup_vip) or matched_snip
+            if backup_vip
+            else None
+        )
+
+        additional = list(getattr(vs, "additional", []) or [])
+        persistence_type = getattr(vs, "persistence_type", None)
+        certkeys = list(getattr(vs, "certkeys", []) or [])
+
+        if persistence_type and ("persistenceType", persistence_type) not in additional:
+            additional.insert(0, ("persistenceType", persistence_type))
+        for cert in certkeys:
+            if ("certkeyName", cert) not in additional:
+                additional.append(("certkeyName", cert))
+
+        return {
+            "vendor": "Citrix ADC",
+            "device": p.device_name or self.device_name,
+            "virt_name": p._extract_virt_name(vs.full_name),
+            "full_name": vs.full_name,
+            "group": p._extract_group_name(vs.full_name),
+            "vip": vs.vip,
+            "vport": vs.vport,
+            "protocol": vs.protocol,
+            "enabled": vs.enabled,
+            "rport": rports[0] if len(rports) == 1 else (", ".join(rports) if rports else None),
+            "snip": matched_snip,
+            "reals": reals_out,
+            "backup": vs.backup_vserver,
+            "backup_vip": backup_vs.vip if backup_vs else None,
+            "backup_vport": backup_vs.vport if backup_vs else None,
+            "backup_snip": backup_snip,
+            "persistence_type": persistence_type,
+            "certkeys": certkeys,
+            "additional": additional,
+        }
+
+    def format_lines(
+        self,
+        virt_name: str,
+        vport: int | str | None = None,
+        real_pips: dict[str, str] | None = None,
+    ) -> str:
+        detail = self.get_vserver_detail(virt_name, vport=vport)
+        if not detail:
+            return f"Name: {virt_name}\nСтатус: не найден в конфиге"
+
+        pips_map = real_pips or {}
+        status_suffix = "" if detail["enabled"] else " | DISABLED"
+        vip_str = (
+            f"{detail['vip']}:{detail['vport']}"
+            if detail["vip"] and detail["vport"] is not None
+            else (detail["vip"] or "-")
+        )
+
+        lines = [
+            f"Name: {detail['virt_name']}{status_suffix}",
+            f"VIP: {vip_str}",
+            f"Group: {detail['group'] or '-'}",
+        ]
+
+        for idx, r in enumerate(detail["reals"], start=1):
+            rip = r["rip"] or r["name"]
+            rport = r["rport"] or detail["rport"]
+            rip_str = f"{rip}:{rport}" if rport is not None else rip
+            snip = pips_map.get(r["name"]) or pips_map.get(rip) or r["snip"]
+            if snip:
+                rip_str += f" (snip: {snip})"
+            if not r["enabled"]:
+                rip_str += " | OFF"
+            lines.append(f"RIP {idx}: {rip_str}")
+
+        if detail["backup"]:
+            if detail["backup_vip"]:
+                b_str = (
+                    f"{detail['backup_vip']}:{detail['backup_vport']}"
+                    if detail["backup_vport"] is not None
+                    else detail["backup_vip"]
+                )
+            else:
+                b_str = detail["backup"]
+
+            b_snip = (
+                    pips_map.get(detail["backup"])
+                    or (pips_map.get(detail["backup_vip"]) if detail["backup_vip"] else None)
+                    or detail.get("backup_snip")
+            )
+            if b_snip:
+                b_str += f" (snip: {b_snip})"
+            lines.append(f"Backup: {b_str}")
+
+        for key, val in detail["additional"]:
+            lines.append(f"{key}: {val}")
+
+        return "\n".join(lines)
+
+    def get_details(
+        self,
+        line_num: int = 1,
+        virt_name: str | None = None,
+        vport: int | str | None = None,
+        real_pips: dict[str, str] | None = None,
+    ) -> str:
+        if not virt_name:
+            return "Виртуальный сервер не указан."
+        return self.format_lines(virt_name, vport=vport, real_pips=real_pips)

@@ -108,12 +108,12 @@ async def get_nat_rule_detail(
             config_text = f.read()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка чтения конфига: {str(e)}")
-    print("vendor lower is", vendor)
+    # print("vendor lower is", vendor)
     try:
         parser = parser_table.get(vendor)(config_text)
     except: parser = None
     if not parser:
-        raise HTTPException(status_code=400, detail=f"Неподдерживаемый вендор: {vendor}")
+        raise HTTPException(status_code=400, detail=f"Вендор не поддерживается.")
 
     return parser.get_details(line_num)
 
