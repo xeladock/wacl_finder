@@ -111,9 +111,10 @@ async def get_nat_rule_detail(
     # print("vendor lower is", vendor)
     try:
         parser = parser_table.get(vendor)(config_text)
-    except: parser = None
-    if not parser:
-        raise HTTPException(status_code=400, detail=f"Вендор не поддерживается.")
+    except: raise HTTPException(status_code=400, detail=f"Вендор не поддерживается.")
+
+    # if not parser:
+    #     raise HTTPException(status_code=400, detail=f"Вендор не поддерживается.")
 
     return parser.get_details(line_num)
 

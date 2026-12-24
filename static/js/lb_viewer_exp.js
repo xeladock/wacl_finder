@@ -39,13 +39,27 @@ function renderDetailData(data) {
         return;
     }
     const numPart = currentDetailIndex ? ` #${currentDetailIndex}` : "";
+//    if (typeof data === "string") {
+//        currentDetailText = data;
+//        if (titleEl) {
+//
+//            titleEl.textContent = `⚖️ Detail LoadBalancer${numPart} policy`;
+//        }
+//        container.innerHTML = `<pre class="detail-lb-pre">${escapeHtml(data)}</pre>`;
+//        return;
+//    }
     if (typeof data === "string") {
         currentDetailText = data;
         if (titleEl) {
-
             titleEl.textContent = `⚖️ Detail LoadBalancer${numPart} policy`;
         }
-        container.innerHTML = `<pre class="detail-lb-pre">${escapeHtml(data)}</pre>`;
+        renderDetailLines(container, data);
+        return;
+    }
+    const textPayload = data.detail ?? data.details ?? data.text;
+    if (typeof textPayload === "string") {
+        currentDetailText = textPayload;
+        renderDetailLines(container, textPayload);
         return;
     }
 
@@ -140,6 +154,27 @@ function downloadDetailResult() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+}
+
+function renderDetailLines(container, text) {
+  container.innerHTML = "";
+  const lines = (text || "").split("\n");
+
+  for (const line of lines) {
+    const row = document.createElement("div");
+    const colonIdx = line.indexOf(":");
+
+    if (colonIdx > 0) {
+      const label = document.createElement("strong");
+      label.textContent = line.slice(0, colonIdx + 1);
+      row.appendChild(label);
+      row.appendChild(document.createTextNode(line.slice(colonIdx + 1)));
+    } else {
+      row.textContent = line;
+    }
+
+    container.appendChild(row);
+  }
 }
 
 function openDetailHelp() {

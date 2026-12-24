@@ -5,10 +5,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
-# from __future__ import annotations
 
-# from dataclasses import dataclass
-# from typing import Iterable
 
 @dataclass
 class AlteonGslbMetric:
@@ -524,10 +521,12 @@ class Alteon_LB_Parser:
             port: int | str | None = None,
             rip: str | None = None,
             pip: str | None = None,
+            name: str | None = None,
     ) -> list[dict]:
         vip_q = vip.strip() if vip else None
         rip_q = rip.strip() if rip else None
         pip_q = pip.strip() if pip else None
+        name_q = name.strip().lower() if name else None
         port_q = str(port).strip() if port is not None and str(port).strip() != "" else None
 
         results: list[dict] = []
@@ -545,36 +544,26 @@ class Alteon_LB_Parser:
                 continue
             if pip_q and pip_q not in rec["pip_list"] and pip_q not in backup_pips:
                 continue
+
+            if name_q:
+                haystack = [
+                    str(rec.get("virt_name") or ""),
+                    str(rec.get("group") or ""),
+                    str(rec.get("backup") or ""),
+                    str(rec.get("backup_group") or ""),
+                ]
+                for r in rec.get("reals") or []:
+                    if r.get("name"):
+                        haystack.append(str(r["name"]))
+                for r in backup_reals:
+                    if r.get("name"):
+                        haystack.append(str(r["name"]))
+                if not any(name_q in item.lower() for item in haystack):
+                    continue
+
             results.append(rec)
 
         return results
-    # def search(
-    #         self,
-    #         *,
-    #         vip: str | None = _build_record
-    #         port: int | str | None = None,
-    #         rip: str | None = None,
-    #         pip: str | None = None,
-    # ) -> list[dict]:
-    #     vip_q = vip.strip() if vip else None
-    #     rip_q = rip.strip() if rip else None
-    #     pip_q = pip.strip() if pip else None
-    #     port_q = str(port).strip() if port is not None and str(port).strip() != "" else None
-    #
-    #     results: list[dict] = []
-    #     for rec in self.iter_active_bindings():
-    #         if vip_q and rec["vip"] != vip_q:
-    #             continue
-    #         if port_q is not None and str(rec["vport"]) != port_q:
-    #             continue
-    #         if rip_q and rip_q not in rec["rip_list"]:
-    #             continue
-    #         if pip_q and pip_q not in rec["pip_list"]:
-    #             continue
-    #         results.append(rec)
-    #
-    #     return results
-
 
 
 #CITRIX
@@ -604,6 +593,8 @@ class CitrixLbVserver:
     backup_vserver: str | None = None
     services: list[str] = field(default_factory=list)
     persistence_type: str | None = None
+    persistence_backup: str | None = None
+    lb_method: str | None = None
     certkeys: list[str] = field(default_factory=list)
     additional: list[tuple[str, str]] = field(default_factory=list)
 
@@ -644,9 +635,13 @@ class Citrix_LB_Parser:
         self.vservers_by_name: dict[str, CitrixLbVserver] = {}
         self.gslb_vservers: dict[str, CitrixGslbVserver] = {}
         self.gslb_services: dict[str, CitrixGslbService] = {}
+        self.monitors: dict[str, str] = {}
+        self.service_monitors: dict[str, list[str]] = {}
 
         if config_text:
             self.parse(config_text)
+
+
 
     @classmethod
     def from_file(cls, file_path: str | Path, device_name: str = "") -> "Citrix_LB_Parser":
@@ -682,6 +677,24 @@ class Citrix_LB_Parser:
                 tokens = full_cmd.split()
             if tokens:
                 yield tokens
+
+    @staticmethod
+    def _format_monitor_spec(tokens: list[str]) -> str:
+        # tokens: ['add', 'lb', 'monitor', '<name>', '<type>', ...]
+        parts: list[str] = []
+        i = 4
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.lower() == "-devno":
+                i += 2
+                continue
+            if " " in tok or '"' in tok:
+                escaped = tok.replace('"', '\\"')
+                parts.append(f'"{escaped}"')
+            else:
+                parts.append(tok)
+            i += 1
+        return " ".join(parts)
 
     @staticmethod
     def _extract_virt_name(full_name: str) -> str:
@@ -723,13 +736,18 @@ class Citrix_LB_Parser:
         self.services.clear()
         self.servers.clear()
         self.snips.clear()
+        self.monitors.clear()
+        self.service_monitors.clear()
+        self.vservers_by_name.clear()
         self.gslb_vservers.clear()
         self.gslb_services.clear()
+        # 1447
+
+
 
         vserver_by_name: dict[str, CitrixLbVserver] = {}
-
+        pending_certs: dict[str, list[str]] = {}
         for tokens in self._iter_commands(config_text):
-            pending_certs: dict[str, list[str]] = {}
             if len(tokens) < 3:
                 continue
 
@@ -765,6 +783,39 @@ class Citrix_LB_Parser:
                 )
 
             # add lb vserver "<name>" <PROTO> <VIP> <VPORT> ...
+                # add lb monitor <name> <type> ...
+            # elif tokens[:3] == ["add", "lb", "monitor"] and len(tokens) >= 5:
+            #     mon_name = tokens[3]
+            #     spec = self._format_monitor_spec(tokens)
+            #     if spec:
+            #         self.monitors[mon_name] = spec
+                    # bind lb monitor <mon_name> <svc_name>
+            elif tokens[:3] == ["bind", "lb", "monitor"] and len(tokens) >= 5:
+                    mon_name, svc_name = tokens[3], tokens[4]
+                    if not svc_name.startswith("-"):
+                        mons = self.service_monitors.setdefault(svc_name, [])
+                        if mon_name not in mons:
+                            mons.append(mon_name)
+
+            # bind service <svc_name> -monitorName <mon_name> ...
+            elif tokens[:2] == ["bind", "service"] and len(tokens) >= 5:
+                svc_name = tokens[2]
+                mon_name = self._get_flag_value(tokens, "-monitorName")
+                if mon_name:
+                    mons = self.service_monitors.setdefault(svc_name, [])
+                    if mon_name not in mons:
+                        mons.append(mon_name)
+                        # add / set lb monitor <name> <type> ...
+            elif tokens[:3] in (["add", "lb", "monitor"], ["set", "lb", "monitor"]) and len(tokens) >= 5:
+                        cmd_kind = tokens[0]
+                        mon_name = tokens[3]
+                        spec = self._format_monitor_spec(tokens)
+                        if spec:
+                            if cmd_kind == "set" and mon_name in self.monitors:
+                                # Если монитор уже был добавлен через add, дописываем/обновляем параметры
+                                self.monitors[mon_name] = f"{self.monitors[mon_name]} {spec}".strip()
+                            else:
+                                self.monitors[mon_name] = spec
             elif tokens[:3] == ["add", "lb", "vserver"] and len(tokens) >= 6:
                 vs_name = tokens[3]
                 proto = tokens[4].lower()
@@ -811,28 +862,7 @@ class Citrix_LB_Parser:
                             vs.additional.append(entry)
                     else:
                         pending_certs.setdefault(vs_name, []).append(cert_name)
-            # elif tokens[:3] == ["add", "lb", "vserver"] and len(tokens) >= 6:
-            #     vs_name = tokens[3]
-            #     proto = tokens[4].lower()
-            #     vip = tokens[5]
-            #     vport_raw = tokens[6] if len(tokens) >= 7 else ""
-            #     vport: int | str | None = (
-            #         int(vport_raw) if vport_raw.isdigit() else (vport_raw or None)
-            #     )
-            #     enabled = not self._has_disabled_state(tokens)
-            #     backup_vs = self._get_flag_value(tokens, "-backupVServer")
-            #
-            #     vs = CitrixLbVserver(
-            #         full_name=vs_name,
-            #         protocol=proto,
-            #         vip=vip,
-            #         vport=vport,
-            #         enabled=enabled,
-            #         backup_vserver=backup_vs,
-            #     )
-            #     self.vservers.append(vs)
-            #     vserver_by_name[vs_name] = vs
-            #     self.vservers_by_name[vs_name] = vs
+
 
             # bind lb vserver "<vs_name>" <svc_name>
             elif tokens[:3] == ["bind", "lb", "vserver"] and len(tokens) >= 5:
@@ -874,17 +904,6 @@ class Citrix_LB_Parser:
                     )
 
                     # bind gslb vserver <vs_name> -serviceName <svc_name> [-order N] ...
-            # elif tokens[:3] == ["bind", "gslb", "vserver"] and len(tokens) >= 6:
-            #         vs_name = tokens[3]
-            #         svc_name = self._get_flag_value(tokens, "-serviceName")
-            #         if not svc_name:
-            #             continue
-            #         order_raw = self._get_flag_value(tokens, "-order")
-            #         order_val = int(order_raw) if order_raw and order_raw.isdigit() else None
-            #
-            #         vs = self.gslb_vservers.get(vs_name)
-            #         if vs is not None:
-            #             vs.bindings.append((svc_name, order_val))
             elif tokens[:3] == ["bind", "gslb", "vserver"] and len(tokens) >= 5:
                 vs_name = tokens[3]
                 vs = self.gslb_vservers.get(vs_name)
@@ -900,6 +919,16 @@ class Citrix_LB_Parser:
                     order_raw = self._get_flag_value(tokens, "-order")
                     order_val = int(order_raw) if order_raw and order_raw.isdigit() else None
                     vs.bindings.append((svc_name, order_val))
+                persistence_backup = self._get_flag_value(tokens, "-persistenceBackup")
+                if persistence_backup and persistence_backup.strip().upper() == "NONE":
+                    persistence_backup = None
+
+                lb_method_raw = self._get_flag_value(tokens, "-lbMethod")
+                lb_method = (
+                    lb_method_raw.strip().replace("_", " ")
+                    if lb_method_raw and lb_method_raw.strip()
+                    else "LEAST CONNECTION"
+                )
     def iter_active_bindings(self) -> Iterable[dict]:
         for vs in self.vservers:
             if not vs.enabled or not vs.vip:
@@ -1445,7 +1474,7 @@ class Detail_lb_Alteon:
 
         lines = [
             f"Domain: {rule.dname}",
-            f"DNS lookup ({dns_lookup}/{total_cnt})",
+            f"DNS lookup: ({dns_lookup}/{total_cnt})",
             f"Active Servers: ({active_cnt}/{total_cnt})",
         ]
         if rule.ttl is not None:
@@ -2026,6 +2055,9 @@ class CitrixVserverDetail:
     persistence_type: str | None
     certkeys: list[str]
     additional: list[tuple[str, str]]
+    persistence_type: str | None
+    persistence_backup: str | None
+    lb_method: str
 
 
 class Detail_lb_Citrix:
@@ -2084,17 +2116,6 @@ class Detail_lb_Citrix:
     ) -> dict | None:
         p = self.parser
         vs = self._find_vserver(virt_name, vport=vport)
-        # vs = self._find_vserver(virt_name)
-        # matches = [
-        #     (v.full_name, v.vip, v.vport, v.protocol)
-        #     for v in p.vservers
-        #     if "sz-test1" in v.full_name.lower() or v.vip == "10.160.16.172"
-        # ]
-        # print("DBG CANDIDATES:", matches)
-        # print("DBG CITRIX:", len(p.vservers), [v.full_name for v in p.vservers[:5]], "q=", repr(virt_name), "vport=",
-        #       repr(vport))
-        # if persistence_type and persistence_type.strip().upper() == "NONE":
-        #     persistence_type = None
         if not vs:
             return None
         if vport is not None and str(vs.vport) != str(vport):
@@ -2103,6 +2124,11 @@ class Detail_lb_Citrix:
         reals_out: list[dict] = []
         rports: list[str] = []
         matched_snip: str | None = None
+
+        monitors_map = getattr(p, "monitors", {}) or {}
+        service_monitors_map = getattr(p, "service_monitors", {}) or {}
+
+
 
         for svc_name in vs.services:
             svc = p.services.get(svc_name)
@@ -2117,12 +2143,25 @@ class Detail_lb_Citrix:
             if snip and not matched_snip:
                 matched_snip = snip
 
+            mon_names = service_monitors_map.get(svc_name, [])
+            if not mon_names:
+                # На случай встроенного tcp-default в GUI: берем монитор tcp, если он задан в конфиге
+                for m_name, spec in monitors_map.items():
+                    if m_name.lower() == "tcp" or spec.upper().startswith("TCP "):
+                        mon_names.append(m_name)
+                        break
+            hc_specs = [monitors_map[m] for m in mon_names if m in monitors_map]
+            hc_text = " | ".join(hc_specs) if hc_specs else None
+            if not hc_text and (svc.rport is not None):
+                hc_text = "tcp-default"
+
             reals_out.append({
                 "name": svc.server_name or svc_name,
                 "service_name": svc_name,
                 "rip": rip,
                 "rport": svc.rport,
                 "snip": snip,
+                "hc": hc_text,
                 "enabled": (srv.enabled if srv else True) and svc.enabled,
             })
 
@@ -2148,6 +2187,12 @@ class Detail_lb_Citrix:
             if ("certkeyName", cert) not in additional:
                 additional.append(("certkeyName", cert))
 
+        persistence_backup = getattr(vs, "persistence_backup", None)
+        lb_method = (getattr(vs, "lb_method", None) or "LEAST CONNECTION").strip()
+
+        if persistence_backup and ("persistenceBackup", persistence_backup) not in additional:
+            additional.append(("persistenceBackup", persistence_backup))
+
         return {
             "vendor": "Citrix ADC",
             "device": p.device_name or self.device_name,
@@ -2168,6 +2213,8 @@ class Detail_lb_Citrix:
             "persistence_type": persistence_type,
             "certkeys": certkeys,
             "additional": additional,
+            "persistence_backup": persistence_backup,
+            "lb_method": lb_method,
         }
 
     def format_lines(
@@ -2188,10 +2235,11 @@ class Detail_lb_Citrix:
             else (detail["vip"] or "-")
         )
 
+        lb_method = detail.get("lb_method") or "LEAST CONNECTION"
         lines = [
             f"Name: {detail['virt_name']}{status_suffix}",
             f"VIP: {vip_str}",
-            f"Group: {detail['group'] or '-'}",
+            f"Group: {detail['group'] or '-'} ({lb_method})",
         ]
 
         for idx, r in enumerate(detail["reals"], start=1):
@@ -2204,6 +2252,9 @@ class Detail_lb_Citrix:
             if not r["enabled"]:
                 rip_str += " | OFF"
             lines.append(f"RIP {idx}: {rip_str}")
+            if r.get("hc"):
+                hc_val = r["hc"]
+                lines.append(f"RIP HC {idx}: {hc_val}" if hc_val == "tcp-default" else f'RIP HC {idx}: "{hc_val}"')
 
         if detail["backup"]:
             if detail["backup_vip"]:

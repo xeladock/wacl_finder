@@ -1,8 +1,10 @@
+import ipaddress
 import os
 from fastapi import HTTPException
+from collections import defaultdict
 
 from path import DATA_DIR
-from unpack_lb_parser import Alteon_LB_Parser, Citrix_LB_Parser
+from unpack_lb_parser import (Alteon_LB_Parser, Citrix_LB_Parser)
 
 BASE_DIR = os.path.join(DATA_DIR, "config_files_clear")
 
@@ -69,6 +71,7 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
 
 
 
+
     if rport is not None and str(rport) != "":
         lines.append(f"rip port: {rport}")
 
@@ -121,7 +124,7 @@ def _format_lb_rule(rec: dict, index: int) -> dict:
         "raw": rec,
     }
 
-from collections import defaultdict
+
 
 
 def group_lb_items_by_name(items: list[dict], *, renumber: bool = False) -> list[dict]:
@@ -210,6 +213,26 @@ def run_lb_search(device: str, query: str = "") -> dict:
             seen_keys: set[tuple] = set()
             merged: list[dict] = []
 
+            def _matches_snip_or_pip(rec: dict, target_ip: str) -> bool:
+                top_fields = (
+                    rec.get("snip"),
+                    rec.get("pip"),
+                    rec.get("vip_pip"),
+                )
+                if any(str(val).strip() == target_ip for val in top_fields if val):
+                    return True
+
+                for ip_val in rec.get("pip_list") or []:
+                    if str(ip_val).strip() == target_ip:
+                        return True
+
+                for r in (rec.get("reals") or []) + (rec.get("backup_reals") or []):
+                    for key in ("snip", "pip"):
+                        val = r.get(key)
+                        if val and str(val).strip() == target_ip:
+                            return True
+                return False
+
             def _add_records(recs: list[dict]) -> None:
                 for r in recs:
                     key = (
@@ -227,12 +250,43 @@ def run_lb_search(device: str, query: str = "") -> dict:
             _add_records(parser.search(rip=q))
             _add_records(parser.search(pip=q))
 
-            q_low = q.lower()
+            # Поиск по SNIP / PIP внутри reals и backup_reals (работает и для IPv4)
             _add_records([
                 rec for rec in parser.iter_active_bindings()
-                if (rec.get("backup_vip") or "").lower() == q_low
-                   or (rec.get("backup") or "").lower() == q_low
+                if _matches_snip_or_pip(rec, q)
             ])
+
+            is_ip = False
+            try:
+                ipaddress.ip_address(q)
+                is_ip = True
+            except ValueError:
+                pass
+
+            if not is_ip:
+                try:
+                    _add_records(parser.search(name=q))
+                except TypeError:
+                    pass
+
+                q_low = q.lower()
+                _add_records([
+                    rec for rec in parser.iter_active_bindings()
+                    if (
+                            (rec.get("backup_vip") or "").lower() == q_low
+                            or (rec.get("backup") or "").lower() == q_low
+                            or q_low in (rec.get("virt_name") or "").lower()
+                            or q_low in (rec.get("group") or "").lower()
+                            or q_low in (rec.get("service_name") or "").lower()
+                    )
+                ])
+
+            # q_low = q.lower()
+            # _add_records([
+            #     rec for rec in parser.iter_active_bindings()
+            #     if (rec.get("backup_vip") or "").lower() == q_low
+            #        or (rec.get("backup") or "").lower() == q_low
+            # ])
             slb_records = merged
             if hasattr(parser, "iter_active_gslb_bindings"):
                 q_low = q.lower()

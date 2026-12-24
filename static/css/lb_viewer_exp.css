@@ -1,6 +1,12 @@
 /* Наследуем базовую геометрию карточки и скроллбаров из lb_viewer.css */
 @import url("/static/css/lb_viewer.css");
 
+#detail-lb-content > div {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.45;
+}
+
 .detail-lb-card {
     gap: 12px;
 }

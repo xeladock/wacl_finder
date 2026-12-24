@@ -48,7 +48,7 @@ app.include_router(lb_router)
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
     # Логируем ошибку на сервере для отладки
-    print(f"GLOBAL EXCEPTION: {exc}")
+    # print(f"GLOBAL EXCEPTION: {exc}")
     return JSONResponse(
         status_code=500,
         content={"detail": f"Внутренняя ошибка сервера: {str(exc)}"}
