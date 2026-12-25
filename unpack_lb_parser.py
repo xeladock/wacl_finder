@@ -637,7 +637,7 @@ class Citrix_LB_Parser:
         self.gslb_services: dict[str, CitrixGslbService] = {}
         self.monitors: dict[str, str] = {}
         self.service_monitors: dict[str, list[str]] = {}
-
+        self.gslb_service_monitors: dict[str, list[str]] = {}
         if config_text:
             self.parse(config_text)
 
@@ -805,6 +805,14 @@ class Citrix_LB_Parser:
                     mons = self.service_monitors.setdefault(svc_name, [])
                     if mon_name not in mons:
                         mons.append(mon_name)
+
+            elif tokens[:3] == ["bind", "gslb", "service"] and len(tokens) >= 6:
+                        svc_name = tokens[3]
+                        mon_name = self._get_flag_value(tokens, "-monitorName")
+                        if mon_name:
+                            mons = self.gslb_service_monitors.setdefault(svc_name, [])
+                            if mon_name not in mons:
+                                mons.append(mon_name)
                         # add / set lb monitor <name> <type> ...
             elif tokens[:3] in (["add", "lb", "monitor"], ["set", "lb", "monitor"]) and len(tokens) >= 5:
                         cmd_kind = tokens[0]
@@ -2070,6 +2078,7 @@ class Detail_lb_Citrix:
         parser: Citrix_LB_Parser | None = None,
     ) -> None:
         self.device_name = device_name
+
         if parser is not None:
             self.parser = parser
             if device_name and not self.parser.device_name:
@@ -2080,6 +2089,141 @@ class Detail_lb_Citrix:
 
     def parse(self, config_text: str) -> None:
         self.parser.parse(config_text)
+
+    @staticmethod
+    def _clean_monitor_spec(mon_name: str, raw_spec: str) -> str:
+        spec = str(raw_spec or "").strip()
+        if not spec:
+            return ""
+
+        name_re = re.escape(str(mon_name or "").strip())
+        if name_re:
+            spec = re.sub(
+                rf'^\s*add\s+lb\s+monitor\s+"?{name_re}"?\s+',
+                "",
+                spec,
+                flags=re.IGNORECASE,
+            )
+            spec = re.sub(
+                rf'^\s*set\s+lb\s+monitor\s+\S+\s+"?{name_re}"?\s+',
+                "",
+                spec,
+                flags=re.IGNORECASE,
+            )
+
+        spec = re.sub(r"\s+-devno\s+\d+\s*$", "", spec, flags=re.IGNORECASE).strip()
+        if len(spec) >= 2 and spec[0] == '"' and spec[-1] == '"':
+            spec = spec[1:-1].strip()
+        return spec
+
+
+    def _resolve_gslb_monitors(self, svc_name: str, svc=None) -> list[str]:
+        p = self.parser
+        monitors_map = getattr(p, "monitors", {}) or {}
+        monitors_ci = {str(k).lower(): k for k in monitors_map}
+
+        candidates_svc = [str(svc_name or "").strip()]
+        srv_name = self._extract_field(svc, "server_name", "server", "servername")
+        if srv_name:
+            candidates_svc.append(str(srv_name).strip())
+        svc_low_set = {s.lower() for s in candidates_svc if s}
+
+        raw_names: list[str] = []
+        for attr in ("gslb_service_monitors", "service_monitors", "gslb_monitors"):
+            m_map = getattr(p, attr, None)
+            if not isinstance(m_map, dict):
+                continue
+            for k, v in m_map.items():
+                if str(k).strip().lower() in svc_low_set and v:
+                    if isinstance(v, (list, tuple, set)):
+                        raw_names.extend(str(x) for x in v if x)
+                    else:
+                        raw_names.append(str(v))
+            if raw_names:
+                break
+
+        if not raw_names and svc is not None:
+            for attr in ("monitor_name", "monitorName", "monitors"):
+                val = self._extract_field(svc, attr)
+                if val:
+                    if isinstance(val, (list, tuple, set)):
+                        raw_names.extend(str(x) for x in val if x)
+                    else:
+                        raw_names.append(str(val))
+                    break
+
+        resolved: list[str] = []
+        for m in raw_names:
+            key = m if m in monitors_map else monitors_ci.get(str(m).lower())
+            if key is not None:
+                cleaned = self._clean_monitor_spec(key, monitors_map[key])
+                if cleaned and cleaned not in resolved:
+                    resolved.append(cleaned)
+        return resolved
+
+    def _find_gslb_vserver(self, virt_name: str):
+        p = self.parser
+        raw = virt_name.strip().strip('"').lower()
+        raw_no_cnt = re.sub(r"\s+\(\d+\)$", "", raw).strip()
+
+        candidates: list[str] = []
+        for val in (raw_no_cnt, raw):
+            if val and val not in candidates:
+                candidates.append(val)
+
+        m = re.search(r"^(.*?)\s*\(([^()]+)\)\s*$", raw_no_cnt)
+        if m:
+            left, inside = m.group(1).strip(), m.group(2).strip()
+            for val in (inside, left):
+                if val and val not in candidates:
+                    candidates.append(val)
+
+        gslb_map = getattr(p, "gslb_vservers", None) or {}
+        items = list(gslb_map.values()) if isinstance(gslb_map, dict) else list(gslb_map)
+
+        # 1. Поиск по domainName / domains
+        for gvs in items:
+            domain = str(getattr(gvs, "domain_name", "") or "").strip().strip('"').lower()
+            domains = [
+                str(d).strip().strip('"').lower()
+                for d in (getattr(gvs, "domains", None) or [])
+            ]
+            if any(c == domain or c in domains for c in candidates if domain or domains):
+                return gvs
+
+        # 2. Фолбэк по имени vserver
+        for gvs in items:
+            name = (
+                str(getattr(gvs, "name", "") or getattr(gvs, "full_name", ""))
+                .strip()
+                .strip('"')
+                .lower()
+            )
+            if any(c == name or name.startswith(c + ":") for c in candidates if name):
+                return gvs
+
+        return None
+    # def _find_gslb_vserver(self, virt_name: str):
+    #     p = self.parser
+    #     target = re.sub(r"\s+\(\d+\)$", "", virt_name.strip().strip('"')).lower()
+    #     gslb_map = getattr(p, "gslb_vservers", None) or {}
+    #     items = list(gslb_map.values()) if isinstance(gslb_map, dict) else list(gslb_map)
+    #
+    #     # 1. Точка распутывания — domainName
+    #     for gvs in items:
+    #         domain = str(getattr(gvs, "domain_name", "") or "").strip().strip('"').lower()
+    #         domains = [str(d).strip().strip('"').lower() for d in (getattr(gvs, "domains", None) or [])]
+    #         if target == domain or target in domains:
+    #             return gvs
+    #
+    #     # 2. Фолбэк по имени vserver
+    #     for gvs in items:
+    #         name = str(getattr(gvs, "name", "") or getattr(gvs, "full_name", "")).strip().strip('"').lower()
+    #         if target == name or name.startswith(target + ":"):
+    #             return gvs
+    #
+    #     return None
+
 
     @staticmethod
     def _norm_port(val: int | str | None) -> str:
@@ -2110,6 +2254,141 @@ class Detail_lb_Citrix:
                 if self._norm_port(vs.vport) == target_port:
                     return vs
         return candidates[0]
+
+
+
+    def _extract_field(self, obj, *names):
+        if obj is None:
+            return None
+        for name in names:
+            if isinstance(obj, dict) and name in obj and obj[name] is not None:
+                return obj[name]
+            val = getattr(obj, name, None)
+            if val is not None:
+                return val
+        return None
+
+    def get_gslb_vserver_detail(self, virt_name: str) -> dict | None:
+        p = self.parser
+        gvs = self._find_gslb_vserver(virt_name)
+        if not gvs:
+            return None
+
+        monitors_map = getattr(p, "monitors", {}) or {}
+        service_monitors_map = (
+                getattr(p, "gslb_service_monitors", None)
+                or getattr(p, "service_monitors", {})
+                or {}
+        )
+        gslb_services_map = (
+                getattr(p, "gslb_services", None)
+                or getattr(p, "services", {})
+                or {}
+        )
+        servers_map = getattr(p, "servers", {}) or {}
+
+        svc_names = list(
+            getattr(gvs, "services", None)
+            or getattr(gvs, "bindings", None)
+            or []
+        )
+        reals_out: list[dict] = []
+
+        for entry in svc_names:
+            svc_name = str(entry[0]) if isinstance(entry, (tuple, list)) and entry else str(entry)
+
+            svc = None
+            if isinstance(gslb_services_map, dict):
+                svc = (
+                        gslb_services_map.get(svc_name)
+                        or gslb_services_map.get(svc_name.lower())
+                        or gslb_services_map.get(entry)
+                )
+
+            server_name = self._extract_field(svc, "server_name", "server", "servername")
+            srv = servers_map.get(server_name) if (isinstance(servers_map, dict) and server_name) else None
+
+            ip = (
+                    self._extract_field(svc, "public_ip", "publicIP", "ip", "rip", "ip_address")
+                    or self._extract_field(srv, "rip", "ip", "ip_address")
+            )
+            port = self._extract_field(svc, "port", "rport", "public_port", "publicPort")
+            enabled = (
+                    bool(self._extract_field(srv, "enabled") if srv is not None else True)
+                    and bool(self._extract_field(svc, "enabled") if svc is not None else True)
+            )
+
+            mon_names = list(
+                service_monitors_map.get(svc_name)
+                or service_monitors_map.get(svc_name.lower())
+                or []
+            )
+            svc_mons = self._extract_field(svc, "monitors", "monitor_names")
+            if isinstance(svc_mons, (list, tuple, set)):
+                for m in svc_mons:
+                    if m not in mon_names:
+                        mon_names.append(m)
+
+            if not mon_names:
+                for m_name, spec in monitors_map.items():
+                    if m_name.lower() == "tcp" or str(spec).upper().startswith("TCP "):
+                        mon_names.append(m_name)
+                        break
+
+            hc_specs = self._resolve_gslb_monitors(svc_name, svc=svc)
+            hc_text = " | ".join(hc_specs) if hc_specs else ("tcp-default-gslb" if port is not None else None)
+
+            snip = p._find_snip_for_rip(ip) if (ip and hasattr(p, "_find_snip_for_rip")) else None
+
+            reals_out.append({
+                "name": server_name or svc_name,
+                "service_name": svc_name,
+                "rip": ip,
+                "rport": port,
+                "snip": snip,
+                "hc": hc_text,
+                "enabled": enabled,
+            })
+
+        domain_name = getattr(gvs, "domain_name", None)
+        if not domain_name:
+            domains = getattr(gvs, "domains", None) or []
+            domain_name = domains[0] if domains else None
+
+        ttl = getattr(gvs, "ttl", None)
+        if ttl is None and domain_name:
+            for attr in ("domain_ttls", "ttls", "ttl_by_domain"):
+                mapping = getattr(gvs, attr, None) or getattr(p, attr, None)
+                if isinstance(mapping, dict) and domain_name in mapping:
+                    ttl = mapping[domain_name]
+                    break
+        if ttl is None:
+            ttl = 300
+
+        print(
+            "GSLB_HC_DEBUG:",
+            "gvs=", getattr(gvs, "name", None),
+            "svc_name=", svc_name,
+            "svc_type=", type(svc).__name__,
+            "gslb_svc_mons=", getattr(p, "gslb_service_monitors", None),
+            "svc_mons=", getattr(p, "service_monitors", None),
+            "mon_keys_sample=", list((getattr(p, "monitors", {}) or {}).keys())[:10],
+        )
+
+        print("GSLB_SVC_ATTRS:", getattr(svc, "__dict__", svc))
+        print("PARSER_KEYS:",
+              [k for k in vars(self.parser).keys() if "mon" in k.lower() or "gslb" in k.lower() or "bind" in k.lower()])
+
+        return {
+            "kind": "GSLB",
+            "vendor": "Citrix ADC",
+            "device": p.device_name or self.device_name,
+            "virt_name": getattr(gvs, "name", None) or virt_name,
+            "domain_name": domain_name,
+            "enabled": getattr(gvs, "enabled", True),
+            "reals": reals_out,
+            "ttl": ttl,
+        }
 
     def get_vserver_detail(
         self, virt_name: str, vport: int | str | None = None
@@ -2280,13 +2559,57 @@ class Detail_lb_Citrix:
 
         return "\n".join(lines)
 
+    def format_gslb_lines(
+            self,
+            virt_name: str,
+            real_pips: dict[str, str] | None = None,
+    ) -> str | None:
+        detail = self.get_gslb_vserver_detail(virt_name)
+        if not detail:
+            return None
+
+        pips_map = real_pips or {}
+        status_suffix = "" if detail["enabled"] else " | DISABLED"
+        lines = [f"Name: {detail['virt_name']}{status_suffix}"]
+
+        if detail.get("domain_name"):
+            lines.append(f"Domain: {detail['domain_name']}")
+
+        for idx, r in enumerate(detail["reals"], start=1):
+            rip = r["rip"] or r["name"]
+            rport = r.get("rport") or self._extract_hc_dest_port(r.get("hc"))
+            rip_str = f"{rip}:{rport}" if rport is not None else str(rip)
+            snip = pips_map.get(r["name"]) or pips_map.get(rip) or r.get("snip")
+            if snip:
+                rip_str += f" (snip: {snip})"
+            if not r["enabled"]:
+                rip_str += " | OFF"
+            lines.append(f"RIP {idx}: {rip_str}")
+            if r.get("hc"):
+                hc_val = r["hc"]
+                lines.append(
+                    f"RIP HC {idx}: {hc_val}"
+                    if hc_val == "tcp-default"
+                    else f'RIP HC {idx}: "{hc_val}"'
+                )
+
+        lines.append(f"TTL: {detail.get('ttl') if detail.get('ttl') is not None else 300}")
+
+        return "\n".join(lines)
+
     def get_details(
-        self,
-        line_num: int = 1,
-        virt_name: str | None = None,
-        vport: int | str | None = None,
-        real_pips: dict[str, str] | None = None,
+            self,
+            line_num: int = 1,
+            virt_name: str | None = None,
+            vport: int | str | None = None,
+            real_pips: dict[str, str] | None = None,
     ) -> str:
         if not virt_name:
             return "Виртуальный сервер не указан."
+        if self._find_vserver(virt_name, vport=vport) is not None:
+            return self.format_lines(virt_name, vport=vport, real_pips=real_pips)
+        gslb_text = self.format_gslb_lines(virt_name, real_pips=real_pips)
+        if gslb_text is not None:
+            return gslb_text
         return self.format_lines(virt_name, vport=vport, real_pips=real_pips)
+
