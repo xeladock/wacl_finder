@@ -2091,6 +2091,13 @@ class Detail_lb_Citrix:
         self.parser.parse(config_text)
 
     @staticmethod
+    def _extract_hc_dest_port(hc_text: str | None) -> str | None:
+        if not hc_text:
+            return None
+        match = re.search(r"-destPort\s+(\d+)", str(hc_text), flags=re.IGNORECASE)
+        return match.group(1) if match else None
+
+    @staticmethod
     def _clean_monitor_spec(mon_name: str, raw_spec: str) -> str:
         spec = str(raw_spec or "").strip()
         if not spec:
@@ -2336,7 +2343,7 @@ class Detail_lb_Citrix:
                         break
 
             hc_specs = self._resolve_gslb_monitors(svc_name, svc=svc)
-            hc_text = " | ".join(hc_specs) if hc_specs else ("tcp-default-gslb" if port is not None else None)
+            hc_text = " | ".join(hc_specs) if hc_specs else ("*" if port is not None else None)
 
             snip = p._find_snip_for_rip(ip) if (ip and hasattr(p, "_find_snip_for_rip")) else None
 
@@ -2365,19 +2372,19 @@ class Detail_lb_Citrix:
         if ttl is None:
             ttl = 300
 
-        print(
-            "GSLB_HC_DEBUG:",
-            "gvs=", getattr(gvs, "name", None),
-            "svc_name=", svc_name,
-            "svc_type=", type(svc).__name__,
-            "gslb_svc_mons=", getattr(p, "gslb_service_monitors", None),
-            "svc_mons=", getattr(p, "service_monitors", None),
-            "mon_keys_sample=", list((getattr(p, "monitors", {}) or {}).keys())[:10],
-        )
+        # print(
+        #     "GSLB_HC_DEBUG:",
+        #     "gvs=", getattr(gvs, "name", None),
+        #     "svc_name=", svc_name,
+        #     "svc_type=", type(svc).__name__,
+        #     "gslb_svc_mons=", getattr(p, "gslb_service_monitors", None),
+        #     "svc_mons=", getattr(p, "service_monitors", None),
+        #     "mon_keys_sample=", list((getattr(p, "monitors", {}) or {}).keys())[:10],
+        # )
 
-        print("GSLB_SVC_ATTRS:", getattr(svc, "__dict__", svc))
-        print("PARSER_KEYS:",
-              [k for k in vars(self.parser).keys() if "mon" in k.lower() or "gslb" in k.lower() or "bind" in k.lower()])
+        # print("GSLB_SVC_ATTRS:", getattr(svc, "__dict__", svc))
+        # print("PARSER_KEYS:",
+        #       [k for k in vars(self.parser).keys() if "mon" in k.lower() or "gslb" in k.lower() or "bind" in k.lower()])
 
         return {
             "kind": "GSLB",
@@ -2432,7 +2439,7 @@ class Detail_lb_Citrix:
             hc_specs = [monitors_map[m] for m in mon_names if m in monitors_map]
             hc_text = " | ".join(hc_specs) if hc_specs else None
             if not hc_text and (svc.rport is not None):
-                hc_text = "tcp-default"
+                hc_text = "*"
 
             reals_out.append({
                 "name": svc.server_name or svc_name,
@@ -2533,7 +2540,7 @@ class Detail_lb_Citrix:
             lines.append(f"RIP {idx}: {rip_str}")
             if r.get("hc"):
                 hc_val = r["hc"]
-                lines.append(f"RIP HC {idx}: {hc_val}" if hc_val == "tcp-default" else f'RIP HC {idx}: "{hc_val}"')
+                lines.append(f"RIP HC {idx}: {hc_val}" if hc_val == "*" else f'RIP HC {idx}: "{hc_val}"')
 
         if detail["backup"]:
             if detail["backup_vip"]:
@@ -2589,7 +2596,7 @@ class Detail_lb_Citrix:
                 hc_val = r["hc"]
                 lines.append(
                     f"RIP HC {idx}: {hc_val}"
-                    if hc_val == "tcp-default"
+                    if hc_val == "*"
                     else f'RIP HC {idx}: "{hc_val}"'
                 )
 
